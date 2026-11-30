@@ -19,6 +19,7 @@ import math
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -40,6 +41,32 @@ from .rc_autocalib_submodules import (
     SemanticFuse,
     make_bev_K_prime,
 )
+
+
+# ----------------------------------------------------------------------------
+# 训练期额外扰动：与 convert_manual_calib.py 的扰动公式一致，但不依赖 data 层
+# ----------------------------------------------------------------------------
+def _rodrigues_np(axis: np.ndarray, angle: float) -> np.ndarray:
+    axis = np.asarray(axis, dtype=np.float64)
+    n = np.linalg.norm(axis)
+    if n < 1e-12:
+        axis = np.array([1.0, 0.0, 0.0])
+    else:
+        axis = axis / n
+    kx, ky, kz = axis
+    K = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]])
+    return np.eye(3) + np.sin(angle) * K + (1.0 - np.cos(angle)) * (K @ K)
+
+
+def sample_train_perturbation(rot_range: float, trans_range: float,
+                              rng: np.random.Generator) -> np.ndarray:
+    """x/y/z 三轴各自独立采样 ±rot_range/±trans_range，返回 4x4 扰动增量。"""
+    rot_vec = rng.uniform(-abs(rot_range), abs(rot_range), size=3)
+    t = rng.uniform(-abs(trans_range), abs(trans_range), size=3)
+    R = _rodrigues_np(rot_vec, float(np.linalg.norm(rot_vec)))
+    delta = np.eye(4, dtype=np.float64)
+    delta[:3, :3], delta[:3, 3] = R, t
+    return delta
 
 
 # ----------------------------------------------------------------------------
@@ -121,7 +148,10 @@ class DataTransform(nn.Module):
                  depth_metric: Optional[nn.Module] = None,
                  ground_offset: float = 0.0, pseudo_stride: int = 4,
                  matcher_3d: Optional[nn.Module] = None,
-                 fv_max_tokens: int = 0, bev_max_tokens: int = 0) -> None:
+                 fv_max_tokens: int = 0, bev_max_tokens: int = 0,
+                 perturb_enabled: bool = False, perturb_seed: int = 0,
+                 perturb_rot_range: float = 0.0,
+                 perturb_trans_range: float = 0.0) -> None:
         super().__init__()
         self.img_size, self.bev_size = tuple(img_size), tuple(bev_size)
         Kp = bev_K_prime if bev_K_prime is not None else make_bev_K_prime(
@@ -135,6 +165,11 @@ class DataTransform(nn.Module):
                                              pseudo_stride, ground_offset)
         self.matcher_3d = matcher_3d
         self.fv_max_tokens, self.bev_max_tokens = fv_max_tokens, bev_max_tokens
+        # 训练期额外扰动（与 convert_manual_calib.py 的扰动公式一致，多加一层）
+        self.perturb_enabled = bool(perturb_enabled)
+        self.perturb_rot_range = float(perturb_rot_range)
+        self.perturb_trans_range = float(perturb_trans_range)
+        self._perturb_rng = np.random.default_rng(perturb_seed)
         self.register_buffer("_dummy", torch.zeros(1))
 
     @staticmethod
@@ -159,7 +194,13 @@ class DataTransform(nn.Module):
         H, W = self.img_size
         Hb, Wb = self.bev_size
         depth = self.depth(image)                                  # (B,1,H,W)
-        r = self.radar_proj(radar_pc, T)                           # Eq.1/2
+        T_used = T
+        if self.training and self.perturb_enabled:
+            delta = sample_train_perturbation(
+                self.perturb_rot_range, self.perturb_trans_range, self._perturb_rng
+            )
+            T_used = T @ torch.as_tensor(delta, dtype=T.dtype, device=T.device)
+        r = self.radar_proj(radar_pc, T_used)                      # Eq.1/2（含训练期扰动）
         p = self.pseudo_bev(depth)                                 # Eq.3
         rgb = F.interpolate(image, size=(H, W), mode="bilinear", align_corners=False)
 
@@ -186,6 +227,7 @@ class DataTransform(nn.Module):
             "idx_FV": idx_fv, "idx_BEV": idx_bev,
             "gt_match_mask_FV": gt_fv, "gt_match_mask_BEV": gt_bev,
             "token_hw_FV": t_hw_fv, "token_hw_BEV": t_hw_bev,
+            "T_used": T_used,   # 本次投影实际使用的外参（训练期含额外扰动）
         }
 
 
@@ -442,6 +484,11 @@ def build_rc_autocalib(cfg) -> RCAutoCalib:
         matcher_3d=matcher,
         fv_max_tokens=int(cfg.get("fv_max_tokens", 1024)),
         bev_max_tokens=int(cfg.get("bev_max_tokens", 0)),
+        # 训练期第二层扰动：与 convert 阶段共用同一套 YAML 参数
+        perturb_enabled=bool(cfg.get("perturb_enabled", False)),
+        perturb_seed=int(cfg.get("perturb_seed", 0)),
+        perturb_rot_range=float(cfg.get("perturb_rot_range", 0.0)),
+        perturb_trans_range=float(cfg.get("perturb_trans_range", 0.0)),
     )
     fe = FeatureExtractor(C=C,
                           pretrained_semantic=bool(cfg.get("pretrained_semantic", True)),
@@ -466,5 +513,5 @@ __all__ = (
     "DataTransform", "FeatureExtractor", "FeatureMatching",
     "SelectiveFusion", "RegressionHead", "RCAutoCalib",
     "build_rc_autocalib", "build_diagonal_match_mask",
-    "calibration_loss", "matching_loss",
+    "sample_train_perturbation", "calibration_loss", "matching_loss",
 )

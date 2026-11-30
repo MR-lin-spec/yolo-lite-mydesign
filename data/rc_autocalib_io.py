@@ -335,28 +335,37 @@ def prepare_viz_data(data_dir: Path, cfg_model: dict, disp_hw: Tuple[int, int] =
     img_disp = cv2.resize(img, (Wd, Hd), interpolation=cv2.INTER_AREA)
     K_disp = scale_intrinsics_np(src_K, src_hw, (Hd, Wd))
 
-    radar_path = data_dir / "radar.npy"
-    if radar_path.exists():
-        pts_all = np.asarray(np.load(radar_path), dtype=np.float32)
-    else:
-        xyz, intensity = read_pcd(data_dir / "0.pcd", max_points=0)
-        pts_all = xyz if intensity is None else np.concatenate([xyz, intensity[:, None]], 1)
-    ring = None
+    # 可视化必须独立于 npy 是否被训练抽稀：
+    #   * 显示点云优先取 PCD 全量（带 ring），保证密集彩色
+    #   * 模型输入仍取 radar.npy（训练实际使用的数据）
     pcd = data_dir / "0.pcd"
+    pts_pcd = ring_pcd = None
     if pcd.exists():
-        xyz_pcd, _, ring_pcd = read_pcd(pcd, max_points=0, with_ring=True)
-        if xyz_pcd.shape[0] == pts_all.shape[0]:
-            ring = ring_pcd
-    if display_points and pts_all.shape[0] > display_points:
-        idx = np.random.default_rng(seed).choice(pts_all.shape[0], display_points, False)
-        pts_disp, ring_disp = pts_all[idx], (ring[idx] if ring is not None else None)
+        xyz_pcd, inten_pcd, ring_pcd = read_pcd(pcd, max_points=0, with_ring=True)
+        pts_pcd = (xyz_pcd if inten_pcd is None
+                   else np.concatenate([xyz_pcd, inten_pcd[:, None]], 1)).astype(np.float32)
+    radar_path = data_dir / "radar.npy"
+    pts_npy = (np.asarray(np.load(radar_path), dtype=np.float32)
+               if radar_path.exists() else None)
+
+    disp_all = pts_pcd if pts_pcd is not None else pts_npy
+    if disp_all is None:
+        raise FileNotFoundError(f"可视化点云缺失: {pcd} / {radar_path}")
+    ring_all = ring_pcd if pts_pcd is not None else None
+    model_all = pts_npy if pts_npy is not None else disp_all
+
+    if display_points and disp_all.shape[0] > display_points:
+        idx = np.random.default_rng(seed).choice(disp_all.shape[0], display_points, False)
+        pts_disp, ring_disp = disp_all[idx], (ring_all[idx] if ring_all is not None else None)
     else:
-        pts_disp, ring_disp = pts_all, ring
-    if model_points and pts_all.shape[0] > model_points:
-        idx = np.random.default_rng(seed + 1).choice(pts_all.shape[0], model_points, False)
-        pts_model = pts_all[idx]
+        pts_disp, ring_disp = disp_all, ring_all
+    if model_points and model_all.shape[0] > model_points:
+        idx = np.random.default_rng(seed + 1).choice(model_all.shape[0], model_points, False)
+        pts_model = model_all[idx]
     else:
-        pts_model = pts_all
+        pts_model = model_all
+    print(f"[信息] 可视化点云 {pts_disp.shape[0]} 点（来自 {'PCD' if pts_pcd is not None else 'npy'}），"
+          f"模型输入 {pts_model.shape[0]} 点（来自 {'npy' if pts_npy is not None else 'PCD'}）")
     return {
         "img_model": img_model, "K_model": K_model, "pts_model": pts_model,
         "img_disp": img_disp, "K_disp": K_disp, "pts_disp": pts_disp,
@@ -404,16 +413,84 @@ def parse_extrinsic(path: Path) -> np.ndarray:
     raise ValueError(f"未在 {path} 中找到 sensor_calib")
 
 
+def _rodrigues_np(axis: np.ndarray, angle: float) -> np.ndarray:
+    """numpy 版罗德里格斯：轴角 → 3x3 旋转矩阵。"""
+    axis = np.asarray(axis, dtype=np.float64)
+    n = np.linalg.norm(axis)
+    if n < 1e-12:
+        axis = np.array([1.0, 0.0, 0.0])
+    else:
+        axis = axis / n
+    kx, ky, kz = axis
+    K = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]])
+    return (np.eye(3) + np.sin(angle) * K
+            + (1.0 - np.cos(angle)) * (K @ K))
+
+
+def sample_perturbation(rot_range: float, trans_range: float,
+                        rng: np.random.Generator):
+    """在 x/y/z 三个方向上**各自独立**采样有正有负的扰动。
+
+    Returns:
+        delta(4,4): 相对标签的扰动变换；rot_vec(3): 各轴旋转角(rad，带符号)；
+        t(3): 各轴平移(m，带符号)。
+    """
+    rot_vec = rng.uniform(-abs(rot_range), abs(rot_range), size=3)
+    t = rng.uniform(-abs(trans_range), abs(trans_range), size=3)
+    R = _rodrigues_np(rot_vec, float(np.linalg.norm(rot_vec)))
+    delta = np.eye(4, dtype=np.float64)
+    delta[:3, :3], delta[:3, 3] = R, t
+    return delta, rot_vec, t
+
+
+def build_init_extrinsic(gt_T: np.ndarray, seed: int,
+                         rot_range: float, trans_range: float,
+                         enabled: bool = True):
+    """训练前扰动：在原始 JSON 标签（初始值）附近做随机扰动，得到 T_init。
+
+    enabled=False 时 T_init = gt_T（关闭第一层扰动，用于消融对照）。
+    T_init = gt_T @ ΔT；ΔT 的 3 个旋转轴与 3 个平移轴各自独立、带正负号。
+    Returns:
+        (T_init, perturb_info) —— perturb_info 记录各轴扰动量及开关状态。
+    """
+    if not enabled:
+        return gt_T.copy(), {
+            "enabled": False,
+            "rot_vec_deg": [0.0, 0.0, 0.0],
+            "trans_vec_m": [0.0, 0.0, 0.0],
+        }
+    rng = np.random.default_rng(seed)
+    delta, rot_vec, t = sample_perturbation(rot_range, trans_range, rng)
+    info = {
+        "enabled": True,
+        "rot_vec_deg": np.degrees(rot_vec).tolist(),
+        "trans_vec_m": t.tolist(),
+    }
+    return gt_T @ delta, info
+
+
 def convert_manual_calib(data_dir: Path, out_json: Optional[Path] = None,
                          radar_out: Optional[Path] = None,
                          camera_out: Optional[Path] = None,
                          to_png: bool = False, max_points: int = 0,
                          no_pcd: bool = False,
                          intrinsic_name: str = INTRINSIC_FILE,
-                         extrinsic_name: str = EXTRINSIC_FILE) -> None:
+                         extrinsic_name: str = EXTRINSIC_FILE,
+                         seed: int = 0, rot_range: float = 0.2,
+                         trans_range: float = 0.5,
+                         perturb_enabled: bool = True) -> None:
     data_dir = Path(data_dir)
     intr = parse_intrinsic(data_dir / intrinsic_name)
-    T = parse_extrinsic(data_dir / extrinsic_name)
+    gt_T = parse_extrinsic(data_dir / extrinsic_name)   # 原始 JSON = 标签
+    T_init, perturb_info = build_init_extrinsic(
+        gt_T, seed, rot_range, trans_range, enabled=perturb_enabled
+    )
+    print(f"外参角色: gt_T = 原始 JSON 标签; T_init = "
+          f"{'标签附近扰动' if perturb_enabled else '标签原值（第一层扰动关闭）'} (seed={seed})")
+    if perturb_enabled:
+        print(f"扰动参数: 各旋转轴 ±{rot_range} rad, 各平移轴 ±{trans_range} m")
+        print(f"各轴扰动(度): {perturb_info['rot_vec_deg']}, 各轴平移(m): {perturb_info['trans_vec_m']}")
+    print(f"T_init == gt_T ? {np.allclose(T_init, gt_T)}")
     img_path = data_dir / "0.png"
     if img_path.exists():
         fmt = detect_image_format(img_path)
@@ -429,11 +506,19 @@ def convert_manual_calib(data_dir: Path, out_json: Optional[Path] = None,
         "cam_K": intr["cam_K"], "cam_dist": intr["cam_dist"],
         "image_h": intr["image_h"], "image_w": intr["image_w"],
         "cam_sensor": intr["sensor"],
-        "T_init": T.tolist(), "gt_T": T.tolist(),
-        "_source": {"intrinsic": intrinsic_name, "extrinsic": extrinsic_name,
-                    "extrinsic_convention": "source_sensor -> camera (P_camera = T @ P_source)"},
+        "T_init": T_init.tolist(), "gt_T": gt_T.tolist(),
+        "_source": {
+            "intrinsic": intrinsic_name, "extrinsic": extrinsic_name,
+            "extrinsic_convention": "source_sensor -> camera (P_camera = T @ P_source)",
+            "gt_T_role": "label from original JSON",
+            "T_init_role": (f"label-perturbed (seed={seed}, rot_range=±{rot_range}, "
+                            f"trans_range=±{trans_range})" if perturb_enabled
+                            else "copy_label (convert perturb disabled)"),
+            "perturbation": perturb_info,
+        },
         "_warning": ["源 PCD 为 LiDAR，不是毫米波雷达；转换仅解决格式。",
-                     "T_init/gt_T 取自 LiDAR->相机外参，仅供 smoke 测试。"],
+                     "gt_T 为 LiDAR->相机标签；T_init 为该标签附近的随机扰动。",
+                     "换 seed 或调整 rot_range/trans_range 可避免每次得到相同扰动。"],
     }
     out_json = out_json or data_dir / "model_calib.json"
     out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -450,7 +535,7 @@ def convert_manual_calib(data_dir: Path, out_json: Optional[Path] = None,
     camera_out = camera_out or data_dir / "radar_camera.npy"
     arr = pts if intensity is None else np.concatenate([pts, intensity[:, None]], 1)
     np.save(radar_out, arr.astype(np.float32))
-    cam = transform_points(pts, T)
+    cam = transform_points(pts, gt_T)   # 相机系点云用标签外参生成
     np.save(camera_out, (cam if intensity is None
                          else np.concatenate([cam, intensity[:, None]], 1)).astype(np.float32))
     print(f"已写出: {radar_out} / {camera_out} ({arr.shape[0]} 点)")
@@ -464,9 +549,17 @@ def _cli():
     ap.add_argument("--to-png", action="store_true")
     ap.add_argument("--max-points", type=int, default=0)
     ap.add_argument("--no-pcd", action="store_true")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--rot-range", type=float, default=0.2)
+    ap.add_argument("--trans-range", type=float, default=0.5)
+    ap.add_argument("--no-perturb", action="store_true",
+                    help="关闭训练前扰动，T_init=gt_T")
     a = ap.parse_args()
     convert_manual_calib(Path(a.data_dir), a.out, a.radar_out, a.camera_out,
-                         a.to_png, a.max_points, a.no_pcd)
+                         a.to_png, a.max_points, a.no_pcd,
+                         seed=a.seed, rot_range=a.rot_range,
+                         trans_range=a.trans_range,
+                         perturb_enabled=not a.no_perturb)
 
 
 if __name__ == "__main__":

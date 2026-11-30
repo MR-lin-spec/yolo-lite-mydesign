@@ -82,6 +82,8 @@ def load_options(argv=None):
     add("--radar-name")
     add("--calib-name")
     add("--no-lidar-gt", dest="use_lidar_gt", action="store_false")
+    add("--no-train-perturb", dest="perturb_enabled", action="store_false",
+        help="关闭训练期 DataTransform 的第二层扰动")
     add("--no-visualize", dest="visualize", action="store_false")
     add("--disp-h", type=int)
     add("--disp-w", type=int)
@@ -89,7 +91,15 @@ def load_options(argv=None):
     add("--model-points", type=int)
     a = ap.parse_args(argv)
 
-    merged = merge_sections(load_yaml(a.config), "train", "data")
+    cfg_yaml = load_yaml(a.config)
+    merged = merge_sections(cfg_yaml, "train", "data")
+    # 与 convert_manual_calib.py 共用 perturb 段（训练期第二层扰动）
+    p_sec = cfg_yaml.get("perturb", {}) or {}
+    merged["perturb_enabled"] = bool(p_sec.get("train_enabled",
+                                               p_sec.get("enabled", False)))
+    merged["perturb_seed"] = int(p_sec.get("seed", 0))
+    merged["perturb_rot_range"] = float(p_sec.get("rot_range", 0.0))
+    merged["perturb_trans_range"] = float(p_sec.get("trans_range", 0.0))
     opts = apply_cli(merged, a)
     opts.setdefault("out", None)
     opts.setdefault("epochs", 20)
@@ -129,6 +139,9 @@ def build_model_cfg(o, K0):
         fv_max_tokens=o.fv_max_tokens, bev_max_tokens=0,
         pretrained_semantic=False, share_backbone=False,
         use_3d_matcher=o.use_lidar_gt, N=3, beta=0.1, lam=0.75,
+        perturb_enabled=o.perturb_enabled, perturb_seed=o.perturb_seed,
+        perturb_rot_range=o.perturb_rot_range,
+        perturb_trans_range=o.perturb_trans_range,
     )
 
 
@@ -150,6 +163,9 @@ def main(argv=None) -> None:
     log.info(f"mode={o.mode} layout={o.layout} data_dir={o.data_dir} "
              f"device={device} epochs={o.epochs} batch_size={o.batch_size} "
              f"max_steps={o.steps or 'unlimited'} lr={o.lr} seed={o.seed}")
+    log.info(f"perturb: train={'on' if o.perturb_enabled else 'off'} "
+             f"(seed={o.perturb_seed}, rot_range={o.perturb_rot_range}, "
+             f"trans_range={o.perturb_trans_range})")
     if o.mode == "smoke":
         log.warning("smoke 模式：LiDAR 冒充雷达，loss 仅用于验证管线。")
 
