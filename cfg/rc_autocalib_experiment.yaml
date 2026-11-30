@@ -1,0 +1,51 @@
+# RC-AutoCalib 实验配置（main.py / convert_manual_calib.py 共用）
+# 运行：python yololite/main.py -c yololite/cfg/rc_autocalib_experiment.yaml
+# CLI 显式参数会覆盖本文件同名字段。
+
+data:
+  # 数据根目录；支持两种布局：
+  #   sample_dirs : 根目录下每个子目录含 meta.json / image.* / radar.*
+  #   flat        : 根目录本身是一帧，含 model_calib.json / image / radar（如 train/）
+  #   auto        : 先找 sample_dirs，找不到再按 flat 处理
+  data_dir: yololite/train
+  layout: auto
+  image_name: 0.png
+  radar_name: radar.npy
+  calib_name: model_calib.json
+  intrinsic_json: camera_h120ua_front-intrinsic.json
+  extrinsic_json: lidar_fairy_top-to-camera_h120ua_front-extrinsic.json
+  crop_h: 1080
+  max_points: 4096
+  use_lidar_gt: false
+  seed: 0
+
+convert:
+  out_json: model_calib.json
+  radar_out: radar.npy
+  camera_out: radar_camera.npy
+  to_png: false
+  max_points: 0          # 0 = 转换全部点
+  no_pcd: false
+
+train:
+  mode: dataset          # smoke / dataset
+  project: yololite/runs/calib
+  name: exp
+  out: null              # null = <run_dir>/weights/last.pt
+  exist_ok: false
+  epochs: 20             # 训练轮数：每轮遍历一次数据集
+  batch_size: 2          # 每个 batch 的样本数；不足时自动复制补齐
+  steps: 0               # 最大迭代次数上限；0=按 epochs 跑满，>0=兼容旧的 steps 语义
+  lr: 0.001
+  img_h: 256
+  img_w: 456
+  bev_size: [200, 200]
+  bev_resolution: 0.8
+  fv_max_tokens: 512
+  device: auto
+  seed: 0
+  visualize: true
+  disp_h: 1080
+  disp_w: 1920
+  display_points: 0
+  model_points: 4096

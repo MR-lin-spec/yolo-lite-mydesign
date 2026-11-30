@@ -32,6 +32,10 @@ class CalibInputConfig:
     max_points: int = 4096
     seed: int = 0
     use_lidar_gt: bool = True
+    layout: str = "auto"
+    image_name: str = "0.png"
+    radar_name: str = "radar.npy"
+    calib_name: str = "model_calib.json"
 
 
 # ----------------------------------------------------------------------------
@@ -209,6 +213,7 @@ def build_smoke_batch(cfg: CalibInputConfig) -> Dict[str, Optional[torch.Tensor]
 
 
 def find_dataset_samples(root: Path) -> List[Path]:
+    """原规范布局：根目录下含 meta.json 的样本子目录。"""
     samples = sorted(p for p in Path(root).iterdir()
                      if p.is_dir() and (p / "meta.json").exists())
     if not samples:
@@ -216,30 +221,67 @@ def find_dataset_samples(root: Path) -> List[Path]:
     return samples
 
 
+def discover_samples(root: Path, layout: str = "auto",
+                     calib_name: str = "model_calib.json") -> List[Path]:
+    """发现样本目录：sample_dirs（多帧）/ flat（单帧根目录）/ auto（自动）。"""
+    root = Path(root)
+    try:
+        samples = find_dataset_samples(root)
+        if layout in ("auto", "sample_dirs"):
+            return samples
+    except FileNotFoundError:
+        if layout == "sample_dirs":
+            raise
+    if layout in ("auto", "flat"):
+        has_calib = ((root / calib_name).exists() or (root / "meta.json").exists())
+        has_data = ((root / "0.png").exists() or (root / "image.jpg").exists()
+                    or (root / "0.pcd").exists() or (root / "radar.npy").exists())
+        if has_calib and has_data:
+            return [root]
+    raise FileNotFoundError(
+        f"{root} 下既无 meta.json 样本目录，也不是含 {calib_name} 的 flat 单帧目录"
+    )
+
+
+def read_sample_meta(sd: Path, calib_name: str = "model_calib.json") -> dict:
+    """优先 meta.json，其次 model_calib.json。"""
+    for name in ("meta.json", calib_name):
+        p = Path(sd) / name
+        if p.exists():
+            return read_json(p)
+    raise FileNotFoundError(f"{sd} 下缺少 meta.json / {calib_name}")
+
+
 def build_dataset_batch(cfg: CalibInputConfig, sample_dirs: List[Path]
                         ) -> Dict[str, Optional[torch.Tensor]]:
-    """按数据规范读取真实样本目录，组装 batch。"""
+    """读取样本目录（支持 sample_dirs 与 flat 单帧）并组装 batch。"""
     images, radars, inits, gts, lidars = [], [], [], [], []
     for sd in sample_dirs:
-        meta = read_json(sd / "meta.json")
-        imgs = list(Path(sd).glob("image.*"))
-        if not imgs:
-            raise FileNotFoundError(f"缺少 image.*: {sd}")
-        images.append(load_image(imgs[0], 0, (cfg.img_h, cfg.img_w)))
+        sd = Path(sd)
+        meta = read_sample_meta(sd, cfg.calib_name)
+        img_path = sd / cfg.image_name
+        if not img_path.exists():
+            imgs = sorted(sd.glob("image.*"))
+            if not imgs:
+                raise FileNotFoundError(f"缺少图像: {sd}")
+            img_path = imgs[0]
+        images.append(load_image(img_path, 0, (cfg.img_h, cfg.img_w)))
         K = np.asarray(meta["cam_K"], dtype=np.float64)
         _ = scale_intrinsics_np(K, (meta.get("image_h", 1080), meta.get("image_w", 1920)),
                                 (cfg.img_h, cfg.img_w))
-        rp = Path(sd) / "radar.pcd"
-        if rp.exists():
+        rp = sd / cfg.radar_name
+        if not rp.exists():
+            rp = sd / "radar.pcd" if (sd / "radar.pcd").exists() else sd / "0.pcd"
+        if rp.suffix.lower() == ".pcd":
             pts, extra = read_pcd(rp, cfg.max_points, cfg.seed)
         else:
-            arr = np.load(Path(sd) / "radar.npy")
+            arr = np.load(rp)
             pts, extra = arr[:, :3], (arr[:, 3] if arr.shape[1] > 3 else None)
         r = pts if extra is None else np.concatenate([pts, extra[:, None]], -1)
         radars.append(torch.from_numpy(np.asarray(r, dtype=np.float32)))
         inits.append(torch.from_numpy(np.asarray(meta["T_init"], dtype=np.float32)))
         gts.append(torch.from_numpy(np.asarray(meta["gt_T"], dtype=np.float32)))
-        lp = Path(sd) / "lidar.npy"
+        lp = sd / "lidar.npy"
         if lp.exists() and cfg.use_lidar_gt:
             lidars.append(torch.from_numpy(np.load(lp).astype(np.float32)))
     return {
@@ -366,10 +408,12 @@ def convert_manual_calib(data_dir: Path, out_json: Optional[Path] = None,
                          radar_out: Optional[Path] = None,
                          camera_out: Optional[Path] = None,
                          to_png: bool = False, max_points: int = 0,
-                         no_pcd: bool = False) -> None:
+                         no_pcd: bool = False,
+                         intrinsic_name: str = INTRINSIC_FILE,
+                         extrinsic_name: str = EXTRINSIC_FILE) -> None:
     data_dir = Path(data_dir)
-    intr = parse_intrinsic(data_dir / INTRINSIC_FILE)
-    T = parse_extrinsic(data_dir / EXTRINSIC_FILE)
+    intr = parse_intrinsic(data_dir / intrinsic_name)
+    T = parse_extrinsic(data_dir / extrinsic_name)
     img_path = data_dir / "0.png"
     if img_path.exists():
         fmt = detect_image_format(img_path)
@@ -386,7 +430,7 @@ def convert_manual_calib(data_dir: Path, out_json: Optional[Path] = None,
         "image_h": intr["image_h"], "image_w": intr["image_w"],
         "cam_sensor": intr["sensor"],
         "T_init": T.tolist(), "gt_T": T.tolist(),
-        "_source": {"intrinsic": INTRINSIC_FILE, "extrinsic": EXTRINSIC_FILE,
+        "_source": {"intrinsic": intrinsic_name, "extrinsic": extrinsic_name,
                     "extrinsic_convention": "source_sensor -> camera (P_camera = T @ P_source)"},
         "_warning": ["源 PCD 为 LiDAR，不是毫米波雷达；转换仅解决格式。",
                      "T_init/gt_T 取自 LiDAR->相机外参，仅供 smoke 测试。"],

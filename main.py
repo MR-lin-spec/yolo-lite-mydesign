@@ -1,22 +1,19 @@
 # -*- coding: utf-8 -*-
-"""RC-AutoCalib 训练入口（YOLO 风格）。
+"""RC-AutoCalib 训练入口（YAML 驱动 + YOLO 风格输出）。
 
-目录结构：
-  runs/calib/exp/
-    train.log          终端 + 文件双端日志
-    results.csv        每步指标
-    summary.txt        训练后指标摘要
-    weights/init.pt    训练前权重
-    weights/last.pt    训练后权重
-    vis/               自动串联的可视化对比图与 metrics.json
+默认配置：yololite/cfg/rc_autocalib_experiment.yaml
+  python yololite/main.py -c yololite/cfg/rc_autocalib_experiment.yaml
+  python yololite/main.py --data-dir yololite/train --mode dataset --steps 20
 
-输入读取全部来自 data/，日志与可视化全部来自 utils/，本文件只做编排。
+CLI 显式参数优先于 YAML；未传参数全部取自 YAML。
+输入来自 data/，日志与可视化来自 utils/，本文件只做编排。
 """
 
 import argparse
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -27,18 +24,22 @@ from yololite.data import (
     CalibInputConfig,
     build_dataset_batch,
     build_smoke_batch,
+    discover_samples,
     ensure_minibatch,
-    find_dataset_samples,
-    prepare_viz_data,
     read_cam_K,
-    read_json,
     read_model_calib,
+    read_sample_meta,
+    prepare_viz_data,
     scale_intrinsics_np,
 )
 from yololite.nn import build_rc_autocalib_model
+from yololite.utils.calib_config import apply_cli, load_yaml, merge_sections, resolve_path
 from yololite.utils.calib_logger import CalibLogger, write_summary
 from yololite.utils.calib_visualization import run_visualization
 from yololite.utils.files import increment_path
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_CFG = ROOT / "cfg" / "rc_autocalib_experiment.yaml"
 
 
 def load_state(path):
@@ -48,118 +49,167 @@ def load_state(path):
     return torch.load(p, map_location="cpu", weights_only=False)
 
 
-def build_model_cfg(args, K0: np.ndarray) -> dict:
-    return dict(
-        C=64, hidden=64, d_k=32, mlp_hidden=64, d_desc=32, r=4,
-        img_size=(args.img_h, args.img_w), bev_size=tuple(args.bev_size),
-        cam_K=K0.tolist(),
-        bev_resolution=args.bev_resolution, bev_origin=(0.0, 0.0),
-        ground_offset=0.0, pseudo_stride=4,
-        fv_max_tokens=args.fv_max_tokens, bev_max_tokens=0,
-        pretrained_semantic=False, share_backbone=False,
-        use_3d_matcher=args.use_lidar_gt, N=3, beta=0.1, lam=0.75,
-    )
+def load_options(argv=None):
+    ap = argparse.ArgumentParser(description="RC-AutoCalib 训练（YAML 驱动）")
+    ap.add_argument("--config", "-c", default=str(DEFAULT_CFG),
+                    help="YAML 配置文件路径")
+
+    def add(*a, **kw):
+        kw.setdefault("default", argparse.SUPPRESS)
+        ap.add_argument(*a, **kw)
+
+    add("--mode", choices=("smoke", "dataset"))
+    add("--data-dir")
+    add("--project")
+    add("--name")
+    add("--out")
+    add("--exist-ok", action="store_true")
+    add("--epochs", type=int)
+    add("--steps", type=int, help="最大迭代次数上限；0 表示按 epochs 跑满")
+    add("--batch-size", type=int)
+    add("--lr", type=float)
+    add("--img-h", type=int)
+    add("--img-w", type=int)
+    add("--crop-h", type=int)
+    add("--max-points", type=int)
+    add("--bev-size", type=int, nargs=2)
+    add("--bev-resolution", type=float)
+    add("--fv-max-tokens", type=int)
+    add("--device", choices=("auto", "cpu", "cuda"))
+    add("--seed", type=int)
+    add("--layout", choices=("auto", "flat", "sample_dirs"))
+    add("--image-name")
+    add("--radar-name")
+    add("--calib-name")
+    add("--no-lidar-gt", dest="use_lidar_gt", action="store_false")
+    add("--no-visualize", dest="visualize", action="store_false")
+    add("--disp-h", type=int)
+    add("--disp-w", type=int)
+    add("--display-points", type=int)
+    add("--model-points", type=int)
+    a = ap.parse_args(argv)
+
+    merged = merge_sections(load_yaml(a.config), "train", "data")
+    opts = apply_cli(merged, a)
+    opts.setdefault("out", None)
+    opts.setdefault("epochs", 20)
+    opts.setdefault("steps", 0)
+    opts.setdefault("batch_size", 2)
+    opts["data_dir"] = str(resolve_path(opts.get("data_dir", ROOT / "manual_calib"), ROOT.parent))
+    opts["project"] = str(resolve_path(opts.get("project", ROOT / "runs" / "calib"), ROOT.parent))
+    if opts["out"]:
+        opts["out"] = str(resolve_path(opts["out"], ROOT.parent))
+    return SimpleNamespace(**opts)
 
 
-def resolve_intrinsics(args):
-    data_dir = Path(args.data_dir)
-    if args.mode == "smoke":
+def resolve_intrinsics(o):
+    data_dir = Path(o.data_dir)
+    if o.mode == "smoke":
         mc = read_model_calib(data_dir)
         if mc is not None:
             K = np.asarray(mc["cam_K"], dtype=np.float64)
             src_hw = (int(mc.get("image_h", 1080)), int(mc.get("image_w", 1920)))
         else:
             K = read_cam_K(data_dir)
-            src_hw = (args.crop_h if args.crop_h else 1080, 1920)
+            src_hw = (o.crop_h if o.crop_h else 1080, 1920)
     else:
-        samples = find_dataset_samples(data_dir)
-        meta = read_json(samples[0] / "meta.json")
+        samples = discover_samples(data_dir, o.layout, o.calib_name)
+        meta = read_sample_meta(samples[0], o.calib_name)
         K = np.asarray(meta["cam_K"], dtype=np.float64)
         src_hw = (int(meta.get("image_h", 1080)), int(meta.get("image_w", 1920)))
-    return scale_intrinsics_np(K, src_hw, (args.img_h, args.img_w))
+    return scale_intrinsics_np(K, src_hw, (o.img_h, o.img_w))
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="RC-AutoCalib 训练（YOLO 风格输出）")
-    ap.add_argument("--mode", choices=("smoke", "dataset"), default="smoke")
-    ap.add_argument("--data-dir", default=str(Path(__file__).parent / "manual_calib"))
-    ap.add_argument("--project", default=str(Path(__file__).parent / "runs" / "calib"))
-    ap.add_argument("--name", default="exp")
-    ap.add_argument("--exist-ok", action="store_true")
-    ap.add_argument("--out", default=None, help="覆盖 last.pt 保存路径")
-    ap.add_argument("--steps", type=int, default=3)
-    ap.add_argument("--lr", type=float, default=1e-3)
-    ap.add_argument("--img-h", type=int, default=256)
-    ap.add_argument("--img-w", type=int, default=456)
-    ap.add_argument("--crop-h", type=int, default=1080)
-    ap.add_argument("--max-points", type=int, default=4096)
-    ap.add_argument("--bev-size", type=int, nargs=2, default=(200, 200))
-    ap.add_argument("--bev-resolution", type=float, default=0.8)
-    ap.add_argument("--fv-max-tokens", type=int, default=512)
-    ap.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--no-lidar-gt", dest="use_lidar_gt", action="store_false")
-    ap.set_defaults(use_lidar_gt=True)
-    ap.add_argument("--no-visualize", action="store_true", help="训练后不自动可视化")
-    ap.add_argument("--disp-h", type=int, default=1080)
-    ap.add_argument("--disp-w", type=int, default=1920)
-    ap.add_argument("--display-points", type=int, default=0)
-    ap.add_argument("--model-points", type=int, default=4096)
-    args = ap.parse_args()
+def build_model_cfg(o, K0):
+    return dict(
+        C=64, hidden=64, d_k=32, mlp_hidden=64, d_desc=32, r=4,
+        img_size=(o.img_h, o.img_w), bev_size=tuple(o.bev_size), cam_K=K0.tolist(),
+        bev_resolution=o.bev_resolution, bev_origin=(0.0, 0.0),
+        ground_offset=0.0, pseudo_stride=4,
+        fv_max_tokens=o.fv_max_tokens, bev_max_tokens=0,
+        pretrained_semantic=False, share_backbone=False,
+        use_3d_matcher=o.use_lidar_gt, N=3, beta=0.1, lam=0.75,
+    )
 
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
-    device = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
-    run_dir = increment_path(Path(args.project) / args.name,
-                             exist_ok=args.exist_ok, mkdir=True)
+
+def main(argv=None) -> None:
+    o = load_options(argv)
+    torch.manual_seed(o.seed)
+    np.random.seed(o.seed)
+    device = ("cuda" if torch.cuda.is_available() else "cpu") if o.device == "auto" else o.device
+    run_dir = increment_path(Path(o.project) / o.name, exist_ok=o.exist_ok, mkdir=True)
     weights_dir = run_dir / "weights"
     weights_dir.mkdir(parents=True, exist_ok=True)
-    last_path = Path(args.out) if args.out else weights_dir / "last.pt"
+    last_path = Path(o.out) if o.out else weights_dir / "last.pt"
     last_path.parent.mkdir(parents=True, exist_ok=True)
     init_path = last_path.parent / "init.pt"
 
     log = CalibLogger(run_dir)
+    log.info(f"config: {DEFAULT_CFG} (CLI overrides applied)")
     log.info(f"run dir: {run_dir}")
-    log.info(f"mode={args.mode} device={device} steps={args.steps} lr={args.lr} seed={args.seed}")
-    if args.mode == "smoke":
+    log.info(f"mode={o.mode} layout={o.layout} data_dir={o.data_dir} "
+             f"device={device} epochs={o.epochs} batch_size={o.batch_size} "
+             f"max_steps={o.steps or 'unlimited'} lr={o.lr} seed={o.seed}")
+    if o.mode == "smoke":
         log.warning("smoke 模式：LiDAR 冒充雷达，loss 仅用于验证管线。")
 
-    K0 = resolve_intrinsics(args)
-    cfg = build_model_cfg(args, K0)
+    K0 = resolve_intrinsics(o)
+    cfg = build_model_cfg(o, K0)
     model = build_rc_autocalib_model(cfg).to(device).train()
     torch.save({"model": model.state_dict(), "cfg": cfg}, init_path)
     log.info(f"saved initial weights: {init_path}")
 
     input_cfg = CalibInputConfig(
-        data_dir=Path(args.data_dir), img_h=args.img_h, img_w=args.img_w,
-        crop_h=args.crop_h, max_points=args.max_points, seed=args.seed,
-        use_lidar_gt=args.use_lidar_gt,
+        data_dir=Path(o.data_dir), img_h=o.img_h, img_w=o.img_w,
+        crop_h=o.crop_h, max_points=o.max_points, seed=o.seed,
+        use_lidar_gt=o.use_lidar_gt, layout=o.layout,
+        image_name=o.image_name, radar_name=o.radar_name, calib_name=o.calib_name,
     )
-    samples = find_dataset_samples(Path(args.data_dir)) if args.mode == "dataset" else []
-    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr)
+    samples = discover_samples(Path(o.data_dir), o.layout, o.calib_name) \
+        if o.mode == "dataset" else []
+    log.info(f"discovered {len(samples)} sample(s)")
+    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=o.lr)
 
-    for step in range(args.steps):
-        t0 = time.time()
-        if args.mode == "smoke":
-            batch = build_smoke_batch(input_cfg)
+    max_steps = o.steps if o.steps > 0 else None
+    global_step = 0
+    stop = False
+    for epoch in range(1, o.epochs + 1):
+        if o.mode == "smoke":
+            epoch_batches = [None]
         else:
-            dirs = [samples[(step + k) % len(samples)] for k in range(min(2, len(samples)))]
-            batch = build_dataset_batch(input_cfg, dirs)
-        batch = ensure_minibatch({k: (v.to(device) if isinstance(v, torch.Tensor) else v)
-                                  for k, v in batch.items()})
-        optimizer.zero_grad(set_to_none=True)
-        out = model(batch["image"], batch["radar"], batch["T_init"],
-                    batch.get("lidar"), batch["gt_T"])
-        loss = out["loss"]
-        loss.backward()
-        optimizer.step()
-        log.metric(step + 1, loss=loss.item(), loss_calib=out["loss_calib"].item(),
-                   loss_matching=out["loss_matching"].item(), dt=time.time() - t0)
+            bs = max(1, o.batch_size)
+            epoch_batches = [samples[i:i + bs] for i in range(0, len(samples), bs)]
+        for batch_dirs in epoch_batches:
+            if max_steps is not None and global_step >= max_steps:
+                stop = True
+                break
+            t0 = time.time()
+            if o.mode == "smoke":
+                batch = build_smoke_batch(input_cfg)
+            else:
+                batch = build_dataset_batch(input_cfg, batch_dirs)
+            batch = ensure_minibatch({k: (v.to(device) if isinstance(v, torch.Tensor) else v)
+                                      for k, v in batch.items()})
+            optimizer.zero_grad(set_to_none=True)
+            out = model(batch["image"], batch["radar"], batch["T_init"],
+                        batch.get("lidar"), batch["gt_T"])
+            loss = out["loss"]
+            loss.backward()
+            optimizer.step()
+            global_step += 1
+            log.metric(global_step, epoch=epoch,
+                       loss=loss.item(), loss_calib=out["loss_calib"].item(),
+                       loss_matching=out["loss_matching"].item(), dt=time.time() - t0)
+        log.info(f"epoch {epoch}/{o.epochs} finished (global_step={global_step})")
+        if stop:
+            log.info(f"reached max_steps={max_steps}, stop training")
+            break
 
-    torch.save({"model": model.state_dict(), "cfg": cfg, "steps": args.steps}, last_path)
+    torch.save({"model": model.state_dict(), "cfg": cfg,
+                "epochs": o.epochs, "steps": global_step}, last_path)
     log.info(f"saved trained weights: {last_path}")
 
-    if not args.no_visualize:
+    if o.visualize:
         try:
             state_init = load_state(init_path)
             model_before = build_rc_autocalib_model(cfg).to(device).eval()
@@ -167,11 +217,8 @@ def main() -> None:
             model_after = build_rc_autocalib_model(cfg).to(device).eval()
             model_after.load_state_dict(load_state(last_path)["model"], strict=True)
             data = prepare_viz_data(
-                Path(args.data_dir), cfg,
-                disp_hw=(args.disp_h, args.disp_w),
-                display_points=args.display_points,
-                model_points=args.model_points,
-                seed=args.seed,
+                Path(o.data_dir), cfg, disp_hw=(o.disp_h, o.disp_w),
+                display_points=o.display_points, model_points=o.model_points, seed=o.seed,
             )
             metrics = run_visualization(model_before, model_after, data,
                                         run_dir / "vis", device)

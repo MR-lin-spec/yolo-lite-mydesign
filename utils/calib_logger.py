@@ -46,8 +46,10 @@ class CalibLogger:
     def metric(self, step: int, **values) -> None:
         """写一行 CSV，并同步打印到终端与日志文件。"""
         row = {"step": step}
-        row.update({k: (round(float(v), 6) if isinstance(v, (int, float)) else v)
-                    for k, v in values.items()})
+        row.update({
+            k: (round(float(v), 6) if isinstance(v, float) else v)
+            for k, v in values.items()
+        })
         if self._csv_header is None:
             self._csv_header = list(row.keys())
             with open(self.csv_path, "w", newline="", encoding="utf-8") as f:
