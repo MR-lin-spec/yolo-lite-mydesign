@@ -1,0 +1,53 @@
+{
+    "camera_h120ua_front-intrinsic": {
+        "sensor_name": "camera_h120ua_front",
+        "target_sensor_name": "camera_h120ua_front",
+        "device_type": "camera",
+        "param_type": "intrinsic",
+        "param": {
+            "img_dist_w": 1920,
+            "img_dist_h": 1080,
+            "cam_K": {
+                "rows": 3,
+                "cols": 3,
+                "type": 6,
+                "continuous": true,
+                "data": [
+                    [
+                        1013.8433211296,
+                        0,
+                        962.9578802625
+                    ],
+                    [
+                        0,
+                        1014.0789583367,
+                        772.7980484442
+                    ],
+                    [
+                        0,
+                        0,
+                        1
+                    ]
+                ]
+            },
+            "cam_dist": {
+                "rows": 1,
+                "cols": 8,
+                "type": 6,
+                "continuous": true,
+                "data": [
+                    [
+                        0.8212981913,
+                        0.0783126834,
+                        7.89079e-05,
+                        1.365e-06,
+                        -0.0016115652,
+                        1.2168150419,
+                        0.3012873449,
+                        0.0012376181
+                    ]
+                ]
+            }
+        }
+    }
+}

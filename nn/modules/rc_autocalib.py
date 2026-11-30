@@ -15,6 +15,7 @@
 ``cfg/rc_autocalib.yaml`` 装配，是"注册-插入"的插入点。
 """
 
+import math
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
@@ -169,8 +170,8 @@ class DataTransform(nn.Module):
             lidar_cam = lidar_pc[..., :3]
             reliable = self.matcher_3d(r["radar_cam"][0], lidar_cam[0])
 
-        t_hw_fv = self._token_hw((H // 8, W // 8), self.fv_max_tokens)
-        t_hw_bev = self._token_hw((Hb // 8, Wb // 8), self.bev_max_tokens)
+        t_hw_fv = self._token_hw((math.ceil(H / 8), math.ceil(W / 8)), self.fv_max_tokens)
+        t_hw_bev = self._token_hw((math.ceil(Hb / 8), math.ceil(Wb / 8)), self.bev_max_tokens)
         idx_fv = self._to_token_idx(r["idx_FV"], (H, W), t_hw_fv)
         idx_bev = self._to_token_idx(r["idx_BEV"], (Hb, Wb), t_hw_bev)
         gt_fv = build_diagonal_match_mask(idx_fv, r["valid_FV"], reliable, t_hw_fv)
@@ -250,13 +251,12 @@ class FeatureMatching(nn.Module):
             "Fhat_i": mca_out["Fhat_i"], "token_hw": mca_out["token_hw"],
         }
         if gt_match is not None:
-            t = mh["P"].shape[-1]
+            B, t = mh["P"].shape[0], mh["P"].shape[-1]
             if gt_match.shape[-1] != t:
-                src = int(gt_match.shape[-1] ** 0.5)
-                dst = int(t ** 0.5)
+                side = math.ceil(t ** 0.5)
                 gt_match = F.interpolate(
-                    gt_match[:, None], size=(dst, dst), mode="area"
-                )[:, 0].reshape(gt_match.shape[0], t, t)
+                    gt_match[:, None], size=(side, side), mode="area"
+                )[:, 0].reshape(B, side * side, side * side)[:, :t, :t]
             out["gt_match"] = gt_match
         return out
 
