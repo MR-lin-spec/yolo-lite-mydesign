@@ -33,9 +33,12 @@ from yololite.nn.modules import scale_intrinsics
 # ----------------------------------------------------------------------------
 # 文件读取
 # ----------------------------------------------------------------------------
-def read_pcd(path: Path, max_points: int = 4096, seed: int = 0
-             ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-    """读取 PCD（binary / ascii），返回 (N,3) 坐标与可选 intensity(N,)。"""
+def read_pcd(path: Path, max_points: int = 4096, seed: int = 0,
+             with_ring: bool = False):
+    """读取 PCD（binary / ascii），返回 (N,3) 坐标与可选 intensity(N,)。
+
+    with_ring=True 时返回 (pts, intensity, ring)，供稠密彩色可视化使用。
+    """
     fields, sizes, types, counts, n_pts, data_mode = [], [], [], [], 0, "ascii"
     with open(path, "rb") as f:
         while True:
@@ -77,12 +80,21 @@ def read_pcd(path: Path, max_points: int = 4096, seed: int = 0
     if "intensity" in fields:
         intensity = (arr["intensity"] if data_mode == "binary"
                      else arr[:, fields.index("intensity")]).astype(np.float32)
+    ring = None
+    if "ring" in fields:
+        ring = (arr["ring"] if data_mode == "binary"
+                else arr[:, fields.index("ring")]).astype(np.float32)
     valid = np.isfinite(pts).all(axis=1)
-    pts, intensity = pts[valid], (intensity[valid] if intensity is not None else None)
+    pts = pts[valid]
+    intensity = intensity[valid] if intensity is not None else None
+    ring = ring[valid] if ring is not None else None
     if max_points and pts.shape[0] > max_points:
         idx = np.random.default_rng(seed).choice(pts.shape[0], max_points, replace=False)
         pts = pts[idx]
         intensity = intensity[idx] if intensity is not None else None
+        ring = ring[idx] if ring is not None else None
+    if with_ring:
+        return pts, intensity, ring
     return pts, intensity
 
 

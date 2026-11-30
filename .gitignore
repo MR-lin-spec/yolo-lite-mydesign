@@ -1,0 +1,4 @@
+vis_compare/*
+*.pt
+*.pyc
+__pycache__/*
