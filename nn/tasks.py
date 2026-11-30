@@ -55,6 +55,29 @@ from yololite.nn.modules import (
     SCDown,
 )
 from yololite.nn.modules.OurConv import Partial_conv3
+# [注册-插入] RC-AutoCalib 模块注册到 parse_model 的 globals() 查找表，
+# 模型 YAML 可直接写 [from, repeats, module, args] 四元组来实例化这些模块。
+from yololite.nn.modules.rc_autocalib import (
+    ActionLSTM,
+    CompactDescriptor,
+    CrossAttention,
+    DataTransform,
+    FeatureExtractor,
+    FeatureMatching,
+    MatchHead,
+    NoiseResistantMatcher,
+    ParamHead,
+    RCAutoCalib,
+    RCChannelAttention,
+    RadarBackbone,
+    RadarProjector,
+    RegressionHead,
+    SelectiveFusion,
+    SemanticBackbone,
+    SemanticFuse,
+    build_rc_autocalib,
+)
+from yololite.nn.modules.rc_autocalib_submodules import DepthEstimator, ImgDerivConv, PseudoBEVProjector
 from yololite.utils import DEFAULT_CFG_DICT, DEFAULT_CFG_KEYS, LOGGER, colorstr, yaml_load
 from yololite.utils.checks import check_requirements
 from yololite.utils.loss import (
@@ -761,6 +784,15 @@ def parse_model(d, ch, verbose=True):
         C3Ghost, C3x, RepC3, C2fPSA, C2fCIB, C2PSA
     })
 
+    # [注册-插入] RC-AutoCalib 模块的通道数由自身 args 指定，不套用 width 缩放
+    rc_autocalib_modules = frozenset({
+        DepthEstimator, RadarProjector, PseudoBEVProjector, RadarBackbone,
+        ImgDerivConv, SemanticBackbone, SemanticFuse, CrossAttention, MatchHead,
+        NoiseResistantMatcher, CompactDescriptor, RCChannelAttention, ActionLSTM,
+        ParamHead, DataTransform, FeatureExtractor, FeatureMatching,
+        SelectiveFusion, RegressionHead, RCAutoCalib,
+    })
+
     for i, (f, n, m, args) in enumerate(d["backbone"] + d["head"]):  # from, number, module, args
         # 动态获取模块类
         m = getattr(torch.nn, m[3:]) if "nn." in m else globals()[m]
@@ -844,6 +876,9 @@ def parse_model(d, ch, verbose=True):
             args = [c1, c2, *args[1:]]
         elif m is CBFuse:
             c2 = ch[f[-1]]
+        elif m in rc_autocalib_modules:
+            # [注册-插入] 由 YAML args 自行决定通道/形状，这里只登记输出通道
+            c2 = ch[f]
         else:
             # 其他未明确处理的模块，默认保持输入通道
             c2 = ch[f]
@@ -902,3 +937,14 @@ def guess_model_scale(model_path):
 
 def guess_model_task(model):
     return "detect"  # 假设是检测
+
+
+def build_rc_autocalib_model(cfg=None):
+    """[注册-插入] 从 cfg/rc_autocalib.yaml（或 dict/路径）构建 RCAutoCalib 容器。
+
+    与 parse_model 的 YOLO 顺序模型不同，RC-AutoCalib 是多输入 + 迭代闭环，
+    因此用独立工厂装配，避免塞进 nn.Sequential。
+    """
+    if cfg is None:
+        cfg = Path(__file__).resolve().parent.parent / "cfg" / "rc_autocalib.yaml"
+    return build_rc_autocalib(cfg)

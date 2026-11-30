@@ -134,5 +134,38 @@ __all__ = (
     "C2fCIB",
     "Attention",
     "PSA",
+    # ---- RC-AutoCalib 二级子模块 ----
+    "rodrigues",
+    "to_homogeneous",
+    "transform_points",
+    "project_points",
+    "project_bev_points",
+    "rasterize_points",
+    "scale_intrinsics",
+    "make_bev_K_prime",
+    "DepthEstimator",
+    "RadarProjector",
+    "PseudoBEVProjector",
+    "RadarBackbone",
+    "ImgDerivConv",
+    "SemanticBackbone",
+    "SemanticFuse",
+    "CrossAttention",
+    "MatchHead",
+    "NoiseResistantMatcher",
+    "CompactDescriptor",
+    "RCChannelAttention",
+    "ActionLSTM",
+    "ParamHead",
+    # ---- RC-AutoCalib 顶层模块 ----
+    "DataTransform",
+    "FeatureExtractor",
+    "FeatureMatching",
+    "SelectiveFusion",
+    "RegressionHead",
+    "RCAutoCalib",
+    "build_rc_autocalib",
 )
+from .rc_autocalib_submodules import *
+from .rc_autocalib import *
 from .OurConv import *

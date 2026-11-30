@@ -3,6 +3,7 @@
 from .tasks import (
     BaseModel,
     DetectionModel,
+    build_rc_autocalib_model,
     attempt_load_one_weight,
     attempt_load_weights,
     guess_model_scale,
@@ -22,6 +23,7 @@ __all__ = (
     "torch_safe_load",
     "DetectionModel",
     "BaseModel",
+    "build_rc_autocalib_model",
     "load_checkpoint",
 )
 
