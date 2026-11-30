@@ -89,8 +89,7 @@
     "extrinsic_convention": "source_sensor -> camera (P_camera = T @ P_source)"
   },
   "_warning": [
-    "源 PCD 为 LiDAR，不是毫米波雷达；本转换仅解决格式，不具备雷达语义。",
-    "T_init 与 gt_T 均取自 LiDAR->相机外参，仅供 smoke 测试，不能作为雷达标定真值。",
-    "图像若被裁剪/缩放，cam_K 必须同步缩放后写入本文件。"
+    "源 PCD 为 LiDAR，不是毫米波雷达；转换仅解决格式。",
+    "T_init/gt_T 取自 LiDAR->相机外参，仅供 smoke 测试。"
   ]
 }

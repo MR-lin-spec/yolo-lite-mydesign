@@ -1,0 +1,429 @@
+# -*- coding: utf-8 -*-
+"""RC-AutoCalib 输入侧工具（data 层）。
+
+只负责：标定 JSON / PCD / 图像读取、内外参转换、点云与图像预处理、批次组装。
+不依赖模型定义、不依赖可视化代码；输出为张量/字典，由上层消费。
+
+独立运行（原始标定文件转模型格式）：
+  python yololite/data/rc_autocalib_io.py --data-dir yololite/manual_calib
+"""
+
+import argparse
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+import torch
+
+INTRINSIC_FILE = "camera_h120ua_front-intrinsic.json"
+EXTRINSIC_FILE = "lidar_fairy_top-to-camera_h120ua_front-extrinsic.json"
+
+
+@dataclass
+class CalibInputConfig:
+    """输入预处理配置；与 CLI / 模型解耦，全部为显式字段。"""
+    data_dir: Path
+    img_h: int = 256
+    img_w: int = 456
+    crop_h: int = 1080
+    max_points: int = 4096
+    seed: int = 0
+    use_lidar_gt: bool = True
+
+
+# ----------------------------------------------------------------------------
+# 基础读取
+# ----------------------------------------------------------------------------
+def read_json(path: Path) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def read_pcd(path: Path, max_points: int = 4096, seed: int = 0,
+             with_ring: bool = False):
+    """读取 PCD（binary/ascii）→ pts(N,3), intensity(N,)，可选 ring(N,)。"""
+    fields, sizes, types, n_pts, data_mode = [], [], [], 0, "ascii"
+    with open(path, "rb") as f:
+        while True:
+            raw = f.readline()
+            if not raw:
+                raise ValueError(f"PCD header 不完整: {path}")
+            line = raw.decode("latin-1").strip()
+            if line.startswith("FIELDS"):
+                fields = line.split()[1:]
+            elif line.startswith("SIZE"):
+                sizes = [int(x) for x in line.split()[1:]]
+            elif line.startswith("TYPE"):
+                types = line.split()[1:]
+            elif line.startswith("POINTS"):
+                n_pts = int(line.split()[1])
+            elif line.startswith("DATA"):
+                data_mode = line.split()[1].lower()
+                break
+        if data_mode == "binary":
+            dtype = np.dtype([(name, f"<{t.lower()}{s}")
+                              for name, t, s in zip(fields, types, sizes)])
+            arr = np.frombuffer(f.read(), dtype=dtype, count=n_pts)
+        else:
+            arr = np.loadtxt(f, dtype=np.float32, max_rows=n_pts)
+            if arr.ndim == 1:
+                arr = arr[None, :]
+    if not all(k in fields for k in ("x", "y", "z")):
+        raise ValueError(f"PCD 缺少 x/y/z 字段: {path}")
+    if data_mode == "binary":
+        pts = np.stack([arr["x"], arr["y"], arr["z"]], -1).astype(np.float32)
+    else:
+        pts = arr[:, [fields.index(k) for k in ("x", "y", "z")]].astype(np.float32)
+
+    def col(name):
+        if name not in fields:
+            return None
+        return (arr[name] if data_mode == "binary" else arr[:, fields.index(name)]).astype(np.float32)
+
+    intensity, ring = col("intensity"), col("ring")
+    valid = np.isfinite(pts).all(1)
+    pts = pts[valid]
+    intensity = intensity[valid] if intensity is not None else None
+    ring = ring[valid] if ring is not None else None
+    if max_points and pts.shape[0] > max_points:
+        idx = np.random.default_rng(seed).choice(pts.shape[0], max_points, False)
+        pts = pts[idx]
+        intensity = intensity[idx] if intensity is not None else None
+        ring = ring[idx] if ring is not None else None
+    if with_ring:
+        return pts, intensity, ring
+    return pts, intensity
+
+
+def read_cam_K(data_dir: Path) -> np.ndarray:
+    """优先读 *-intrinsic.json 的 cam_K.data，其次读 intrinsics.json。"""
+    p = Path(data_dir) / INTRINSIC_FILE
+    if p.exists():
+        for v in read_json(p).values():
+            if "param" in v and "cam_K" in v["param"]:
+                return np.asarray(v["param"]["cam_K"]["data"], dtype=np.float64)
+    p = Path(data_dir) / "intrinsics.json"
+    if p.exists():
+        d = read_json(p).get("camera_h120ua_front", {})
+        return np.array([[d["fx"], 0.0, d["cx"]],
+                         [0.0, d["fy"], d["cy"]], [0.0, 0.0, 1.0]])
+    raise FileNotFoundError(f"未找到相机内参: {data_dir}")
+
+
+def read_lidar_to_cam(data_dir: Path) -> np.ndarray:
+    """LiDAR→相机 4×4 外参；缺失时返回单位阵并提示。"""
+    p = Path(data_dir) / EXTRINSIC_FILE
+    if not p.exists():
+        print(f"[警告] 未找到 LiDAR→相机外参，使用单位阵: {data_dir}")
+        return np.eye(4, dtype=np.float64)
+    for v in read_json(p).values():
+        if "param" in v and "sensor_calib" in v["param"]:
+            return np.asarray(v["param"]["sensor_calib"]["data"], dtype=np.float64)
+    return np.eye(4, dtype=np.float64)
+
+
+def read_model_calib(data_dir: Path) -> Optional[dict]:
+    """读取 convert_manual_calib 生成的 model_calib.json。"""
+    p = Path(data_dir) / "model_calib.json"
+    return read_json(p) if p.exists() else None
+
+
+def scale_intrinsics_np(K: np.ndarray, src_hw: Tuple[int, int],
+                        dst_hw: Tuple[int, int]) -> np.ndarray:
+    """图像缩放后同步缩放内参（纯 numpy，避免依赖 nn 层）。"""
+    K = np.asarray(K, dtype=np.float64).copy()
+    sy = dst_hw[0] / src_hw[0]
+    sx = dst_hw[1] / src_hw[1]
+    K[0] *= sx
+    K[1] *= sy
+    return K
+
+
+def load_image(path: Path, crop_h: int, size: Tuple[int, int]) -> torch.Tensor:
+    """按文件魔数读取图像（兼容后缀名错误），裁剪/缩放后返回 RGB 张量 (3,H,W)。"""
+    img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if img is None:
+        raise FileNotFoundError(f"无法读取图像: {path}")
+    if crop_h and crop_h < img.shape[0]:
+        img = img[:crop_h]
+    h, w = size
+    img = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
+    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    return torch.from_numpy(rgb).permute(2, 0, 1).contiguous()
+
+
+def transform_points(pts: np.ndarray, T: np.ndarray) -> np.ndarray:
+    """源坐标系点云 → 相机系：P_cam = P_src @ R.T + t。"""
+    return np.asarray(pts)[:, :3] @ T[:3, :3].T + T[:3, 3]
+
+
+def detect_image_format(path: Path) -> str:
+    with open(path, "rb") as f:
+        head = f.read(16)
+    if head[:3] == b"\xff\xd8\xff":
+        return "JPEG"
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "PNG"
+    return "UNKNOWN"
+
+
+# ----------------------------------------------------------------------------
+# 批次组装
+# ----------------------------------------------------------------------------
+def build_smoke_batch(cfg: CalibInputConfig) -> Dict[str, Optional[torch.Tensor]]:
+    """单帧冒烟批次：优先用 model_calib.json；否则用原始外参 + T=I。"""
+    data_dir = Path(cfg.data_dir)
+    mc = read_model_calib(data_dir)
+    image = load_image(data_dir / "0.png", cfg.crop_h, (cfg.img_h, cfg.img_w))[None]
+    if mc is not None:
+        K = np.asarray(mc["cam_K"], dtype=np.float64)
+        src_hw = (mc.get("image_h", 1080), mc.get("image_w", 1920))
+    else:
+        K = read_cam_K(data_dir)
+        src_hw = (cfg.crop_h or 1080, 1920)
+    _ = scale_intrinsics_np(K, src_hw, (cfg.img_h, cfg.img_w))  # 模型 cfg 已缩放 K，此处仅校验
+
+    pts, intensity = read_pcd(data_dir / "0.pcd", cfg.max_points, cfg.seed)
+    if mc is not None:
+        T = torch.as_tensor(mc["T_init"], dtype=torch.float32)[None]
+        gt = torch.as_tensor(mc["gt_T"], dtype=torch.float32)[None]
+        T_np = np.asarray(mc["T_init"], dtype=np.float64)
+        radar_pts = pts
+    else:
+        T_np = read_lidar_to_cam(data_dir)
+        radar_pts = transform_points(pts, T_np)
+        T = torch.eye(4, dtype=torch.float32)[None]
+        gt = T.clone()
+    pts_cam = transform_points(pts, T_np)
+    radar = radar_pts if intensity is None else np.concatenate([radar_pts, intensity[:, None]], -1)
+    return {
+        "image": image,
+        "radar": torch.from_numpy(np.asarray(radar, dtype=np.float32))[None],
+        "T_init": T,
+        "gt_T": gt,
+        "lidar": torch.from_numpy(pts_cam.astype(np.float32))[None] if cfg.use_lidar_gt else None,
+    }
+
+
+def find_dataset_samples(root: Path) -> List[Path]:
+    samples = sorted(p for p in Path(root).iterdir()
+                     if p.is_dir() and (p / "meta.json").exists())
+    if not samples:
+        raise FileNotFoundError(f"{root} 下没有含 meta.json 的样本目录")
+    return samples
+
+
+def build_dataset_batch(cfg: CalibInputConfig, sample_dirs: List[Path]
+                        ) -> Dict[str, Optional[torch.Tensor]]:
+    """按数据规范读取真实样本目录，组装 batch。"""
+    images, radars, inits, gts, lidars = [], [], [], [], []
+    for sd in sample_dirs:
+        meta = read_json(sd / "meta.json")
+        imgs = list(Path(sd).glob("image.*"))
+        if not imgs:
+            raise FileNotFoundError(f"缺少 image.*: {sd}")
+        images.append(load_image(imgs[0], 0, (cfg.img_h, cfg.img_w)))
+        K = np.asarray(meta["cam_K"], dtype=np.float64)
+        _ = scale_intrinsics_np(K, (meta.get("image_h", 1080), meta.get("image_w", 1920)),
+                                (cfg.img_h, cfg.img_w))
+        rp = Path(sd) / "radar.pcd"
+        if rp.exists():
+            pts, extra = read_pcd(rp, cfg.max_points, cfg.seed)
+        else:
+            arr = np.load(Path(sd) / "radar.npy")
+            pts, extra = arr[:, :3], (arr[:, 3] if arr.shape[1] > 3 else None)
+        r = pts if extra is None else np.concatenate([pts, extra[:, None]], -1)
+        radars.append(torch.from_numpy(np.asarray(r, dtype=np.float32)))
+        inits.append(torch.from_numpy(np.asarray(meta["T_init"], dtype=np.float32)))
+        gts.append(torch.from_numpy(np.asarray(meta["gt_T"], dtype=np.float32)))
+        lp = Path(sd) / "lidar.npy"
+        if lp.exists() and cfg.use_lidar_gt:
+            lidars.append(torch.from_numpy(np.load(lp).astype(np.float32)))
+    return {
+        "image": torch.stack(images),
+        "radar": torch.stack(radars),
+        "T_init": torch.stack(inits),
+        "gt_T": torch.stack(gts),
+        "lidar": torch.stack(lidars) if lidars else None,
+    }
+
+
+def ensure_minibatch(batch: Dict, min_bs: int = 2) -> Dict:
+    """BatchNorm1d 训练需要 batch>1，单样本时复制补齐。"""
+    if batch["image"].shape[0] >= min_bs:
+        return batch
+    return {k: (v.repeat(min_bs, *([1] * (v.dim() - 1))) if isinstance(v, torch.Tensor) else v)
+            for k, v in batch.items()}
+
+
+# ----------------------------------------------------------------------------
+# 可视化数据准备（仍属输入侧：读文件、裁剪、抽稀）
+# ----------------------------------------------------------------------------
+def prepare_viz_data(data_dir: Path, cfg_model: dict, disp_hw: Tuple[int, int] = (1080, 1920),
+                     display_points: int = 0, model_points: int = 4096,
+                     seed: int = 0) -> dict:
+    """准备可视化所需数据：全分辨率显示图/内参 + 全部点云 + 小图模型输入。"""
+    data_dir = Path(data_dir)
+    mc = read_model_calib(data_dir)
+    if mc is not None:
+        src_K = np.asarray(mc["cam_K"], dtype=np.float64)
+        T0 = np.asarray(mc["T_init"], dtype=np.float64)
+        Tgt = np.asarray(mc["gt_T"], dtype=np.float64)
+        src_hw = (int(mc.get("image_h", 1080)), int(mc.get("image_w", 1920)))
+    else:
+        src_K = read_cam_K(data_dir)
+        T0 = read_lidar_to_cam(data_dir)
+        Tgt = T0.copy()
+        src_hw = (1080, 1920)
+
+    img = cv2.imread(str(data_dir / "0.png"), cv2.IMREAD_COLOR)
+    if img is None:
+        raise FileNotFoundError(f"无法读取图像: {data_dir / '0.png'}")
+    if img.shape[0] > src_hw[0]:
+        img = img[:src_hw[0]]
+    Hm, Wm = [int(v) for v in cfg_model["img_size"]]
+    img_model = cv2.resize(img, (Wm, Hm), interpolation=cv2.INTER_AREA)
+    K_model = (np.asarray(cfg_model["cam_K"], dtype=np.float64)
+               if cfg_model.get("cam_K") is not None else
+               scale_intrinsics_np(src_K, src_hw, (Hm, Wm)))
+    Hd, Wd = disp_hw
+    img_disp = cv2.resize(img, (Wd, Hd), interpolation=cv2.INTER_AREA)
+    K_disp = scale_intrinsics_np(src_K, src_hw, (Hd, Wd))
+
+    radar_path = data_dir / "radar.npy"
+    if radar_path.exists():
+        pts_all = np.asarray(np.load(radar_path), dtype=np.float32)
+    else:
+        xyz, intensity = read_pcd(data_dir / "0.pcd", max_points=0)
+        pts_all = xyz if intensity is None else np.concatenate([xyz, intensity[:, None]], 1)
+    ring = None
+    pcd = data_dir / "0.pcd"
+    if pcd.exists():
+        xyz_pcd, _, ring_pcd = read_pcd(pcd, max_points=0, with_ring=True)
+        if xyz_pcd.shape[0] == pts_all.shape[0]:
+            ring = ring_pcd
+    if display_points and pts_all.shape[0] > display_points:
+        idx = np.random.default_rng(seed).choice(pts_all.shape[0], display_points, False)
+        pts_disp, ring_disp = pts_all[idx], (ring[idx] if ring is not None else None)
+    else:
+        pts_disp, ring_disp = pts_all, ring
+    if model_points and pts_all.shape[0] > model_points:
+        idx = np.random.default_rng(seed + 1).choice(pts_all.shape[0], model_points, False)
+        pts_model = pts_all[idx]
+    else:
+        pts_model = pts_all
+    return {
+        "img_model": img_model, "K_model": K_model, "pts_model": pts_model,
+        "img_disp": img_disp, "K_disp": K_disp, "pts_disp": pts_disp,
+        "ring_disp": ring_disp, "hw_disp": (Hd, Wd),
+        "T0": T0, "Tgt": Tgt,
+    }
+
+
+# ----------------------------------------------------------------------------
+# 原始标定 JSON → 模型格式（输入转换）
+# ----------------------------------------------------------------------------
+def parse_intrinsic(path: Path) -> Dict:
+    d = read_json(path)
+    for v in d.values():
+        p = v.get("param", {})
+        if "cam_K" in p:
+            K = np.asarray(p["cam_K"]["data"], dtype=np.float64)
+            if K.shape != (3, 3):
+                raise ValueError(f"cam_K 形状应为 (3,3)，实际 {K.shape}")
+            dist = np.asarray(p.get("cam_dist", {}).get("data", [[0.0] * 8]), dtype=np.float64)
+            return {"cam_K": K.tolist(), "cam_dist": dist.tolist(),
+                    "image_w": int(p.get("img_dist_w", 1920)),
+                    "image_h": int(p.get("img_dist_h", 1080)),
+                    "sensor": v.get("sensor_name", "camera_h120ua_front")}
+    raise ValueError(f"未在 {path} 中找到 cam_K")
+
+
+def parse_extrinsic(path: Path) -> np.ndarray:
+    d = read_json(path)
+    for v in d.values():
+        p = v.get("param", {})
+        if "sensor_calib" in p:
+            T = np.asarray(p["sensor_calib"]["data"], dtype=np.float64)
+            if T.shape != (4, 4):
+                raise ValueError(f"sensor_calib 形状应为 (4,4)，实际 {T.shape}")
+            R = T[:3, :3]
+            ortho = float(np.abs(R @ R.T - np.eye(3)).max())
+            det = float(np.linalg.det(R))
+            print(f"外参校验: ortho_err={ortho:.3e}, det(R)={det:.6f}")
+            if ortho > 1e-3 or abs(det - 1.0) > 1e-3:
+                raise ValueError("外参旋转块不是合法旋转矩阵")
+            if not np.allclose(T[3], [0, 0, 0, 1]):
+                raise ValueError("外参最后一行应为 [0,0,0,1]")
+            return T
+    raise ValueError(f"未在 {path} 中找到 sensor_calib")
+
+
+def convert_manual_calib(data_dir: Path, out_json: Optional[Path] = None,
+                         radar_out: Optional[Path] = None,
+                         camera_out: Optional[Path] = None,
+                         to_png: bool = False, max_points: int = 0,
+                         no_pcd: bool = False) -> None:
+    data_dir = Path(data_dir)
+    intr = parse_intrinsic(data_dir / INTRINSIC_FILE)
+    T = parse_extrinsic(data_dir / EXTRINSIC_FILE)
+    img_path = data_dir / "0.png"
+    if img_path.exists():
+        fmt = detect_image_format(img_path)
+        img = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+        print(f"图像: {img_path.name} 实际格式={fmt} 尺寸={img.shape[1]}x{img.shape[0]} "
+              f"(内参声明 {intr['image_w']}x{intr['image_h']})")
+        if (img.shape[1], img.shape[0]) != (intr["image_w"], intr["image_h"]):
+            print("[警告] 图像尺寸与内参声明不一致：请裁剪/缩放图像并同步缩放 cam_K。")
+        if to_png and fmt == "JPEG":
+            cv2.imwrite(str(data_dir / "0_converted.png"), img)
+            print(f"已写出真正 PNG: {data_dir / '0_converted.png'}")
+    result = {
+        "cam_K": intr["cam_K"], "cam_dist": intr["cam_dist"],
+        "image_h": intr["image_h"], "image_w": intr["image_w"],
+        "cam_sensor": intr["sensor"],
+        "T_init": T.tolist(), "gt_T": T.tolist(),
+        "_source": {"intrinsic": INTRINSIC_FILE, "extrinsic": EXTRINSIC_FILE,
+                    "extrinsic_convention": "source_sensor -> camera (P_camera = T @ P_source)"},
+        "_warning": ["源 PCD 为 LiDAR，不是毫米波雷达；转换仅解决格式。",
+                     "T_init/gt_T 取自 LiDAR->相机外参，仅供 smoke 测试。"],
+    }
+    out_json = out_json or data_dir / "model_calib.json"
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2)
+    print(f"已写出内外参: {out_json}")
+    if no_pcd:
+        return
+    pcd = data_dir / "0.pcd"
+    if not pcd.exists():
+        return
+    pts, intensity = read_pcd(pcd, max_points=max_points)
+    radar_out = radar_out or data_dir / "radar.npy"
+    camera_out = camera_out or data_dir / "radar_camera.npy"
+    arr = pts if intensity is None else np.concatenate([pts, intensity[:, None]], 1)
+    np.save(radar_out, arr.astype(np.float32))
+    cam = transform_points(pts, T)
+    np.save(camera_out, (cam if intensity is None
+                         else np.concatenate([cam, intensity[:, None]], 1)).astype(np.float32))
+    print(f"已写出: {radar_out} / {camera_out} ({arr.shape[0]} 点)")
+
+
+def _cli():
+    ap = argparse.ArgumentParser(description="manual_calib 输入格式转换")
+    ap.add_argument("--data-dir", default=str(Path(__file__).resolve().parent.parent / "manual_calib"))
+    ap.add_argument("--out", default=None); ap.add_argument("--radar-out", default=None)
+    ap.add_argument("--camera-out", default=None)
+    ap.add_argument("--to-png", action="store_true")
+    ap.add_argument("--max-points", type=int, default=0)
+    ap.add_argument("--no-pcd", action="store_true")
+    a = ap.parse_args()
+    convert_manual_calib(Path(a.data_dir), a.out, a.radar_out, a.camera_out,
+                         a.to_png, a.max_points, a.no_pcd)
+
+
+if __name__ == "__main__":
+    _cli()
