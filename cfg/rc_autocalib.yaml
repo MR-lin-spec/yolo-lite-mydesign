@@ -28,6 +28,7 @@ parameters:
   r: 4
   hidden: 256
   rot_scale: 0.1
+  use_imu_prior: false
   use_3d_matcher: true
   perturb_enabled: false
   perturb_seed: 0
@@ -39,6 +40,43 @@ parameters:
     ds: 0.1
     phi: 0.1
     chunk: 256
+
+# Optional runtime IMU path. Keep disabled for the legacy image/radar dataset.
+preprocess:
+  time_sync_aligner:
+    enabled: false
+    args:
+      max_offset: 0.1
+      clock_offset_init: 0.0
+      estimate_offset: false
+      rot_corr_min: 0.6
+  imu_preintegrator:
+    enabled: false
+    args:
+      gravity: 9.81
+      gravity_axis: 1
+      gyro_noise: 0.001
+      acc_noise: 0.01
+      bias_estimation: false
+      static_window: 100
+      static_gyro_thresh: 0.02
+      static_acc_thresh: 0.1
+      max_preint_sec: 0.5
+
+perception:
+  sliding_window_buffer:
+    enabled: false
+    args:
+      max_frames: 20
+  observability_assessor:
+    enabled: false
+    args:
+      min_rot_excitation: 0.2
+      min_trans_excitation: 0.5
+      min_match_inlier_ratio: 0.3
+      max_cond_number: 10000.0
+      min_keyframes: 5
+      score_weights: {rot: 0.3, trans: 0.2, match: 0.3, cond: 0.2}
 
 layers:
   # [from, repeats, module, args]

@@ -41,6 +41,7 @@ from .rc_autocalib_submodules import (
     SemanticFuse,
     make_bev_K_prime,
 )
+from .rc_autocalib_imu import IMUPreintegrator, ObservabilityAssessor, SlidingWindowBuffer, TimeSyncAligner
 
 
 # ----------------------------------------------------------------------------
@@ -359,7 +360,8 @@ class RegressionHead(nn.Module):
     def __init__(self, C: int = 256, hidden: int = 256, N: int = 3,
                  rot_scale: float = 0.1, lstm: Optional[nn.Module] = None,
                  rot_head: Optional[nn.Module] = None,
-                 trans_head: Optional[nn.Module] = None) -> None:
+                 trans_head: Optional[nn.Module] = None,
+                 use_imu_prior: bool = False) -> None:
         super().__init__()
         self.lstm = lstm if lstm is not None else ActionLSTM(C, hidden, N)
         self.param = ParamHead(hidden, rot_scale)
@@ -368,16 +370,23 @@ class RegressionHead(nn.Module):
         if trans_head is not None:
             self.param.trans = trans_head
         self.N = N
+        self.use_imu_prior = bool(use_imu_prior)
 
     def forward(self, F_select: torch.Tensor,
-                hidden: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+                hidden: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+                imu_prior: Optional[torch.Tensor] = None,
+                obs_score: Optional[torch.Tensor] = None
                 ) -> Dict[str, torch.Tensor]:
         out, h = self.lstm(F_select, hidden)
-        p = self.param(out)
-        return {
+        p = self.param(out, imu_prior=imu_prior if self.use_imu_prior else None,
+                   obs_score=obs_score)
+        result = {
             "T_inc": p["T_inc"], "rot_vec": p["rot_vec"],
             "trans": p["trans"], "hidden": h,
         }
+        if "gate_value" in p:
+            result["gate_value"] = p["gate_value"]
+        return result
 
     def forward_sequence(self, F_select: torch.Tensor,
                          steps: Optional[int] = None) -> torch.Tensor:
@@ -406,7 +415,12 @@ class RCAutoCalib(nn.Module):
                  selective_fusion: SelectiveFusion,
                  regression_head: RegressionHead,
                  N: int = 3, beta: float = 0.1, lam: float = 0.75,
-                 graph: Optional[list] = None) -> None:
+                 graph: Optional[list] = None,
+                 imu_preintegrator: Optional[nn.Module] = None,
+                 time_sync_aligner: Optional[nn.Module] = None,
+                 observability_assessor: Optional[nn.Module] = None,
+                 window_buffer: Optional[SlidingWindowBuffer] = None,
+                 use_imu_prior: bool = False) -> None:
         super().__init__()
         self.data_transform = data_transform
         self.feature_extract = feature_extract
@@ -415,6 +429,11 @@ class RCAutoCalib(nn.Module):
         self.selective_fusion = selective_fusion
         self.regression_head = regression_head
         self.N, self.beta, self.lam = N, beta, lam
+        self.imu_preintegrator = imu_preintegrator
+        self.time_sync_aligner = time_sync_aligner
+        self.observability_assessor = observability_assessor
+        self.window_buffer = window_buffer
+        self.use_imu_prior = bool(use_imu_prior)
         self.graph = graph or _default_rc_graph()
         role_modules = {
             "data_transform": data_transform,
@@ -430,11 +449,44 @@ class RCAutoCalib(nn.Module):
 
     def forward(self, image: torch.Tensor, radar_pc: torch.Tensor,
                 T_init: torch.Tensor, lidar_pc: Optional[torch.Tensor] = None,
-                gt_T: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
+                gt_T: Optional[torch.Tensor] = None,
+                imu_seq: Optional[torch.Tensor] = None,
+                imu_ts: Optional[torch.Tensor] = None,
+                cam_ts: Optional[torch.Tensor] = None,
+                point_ts: Optional[torch.Tensor] = None,
+                lidar_ts: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
         T, hidden = T_init, None
         steps, match_outs, perturb_logs = [], [], []
         loss_calib = T_init.new_zeros(())
         loss_match = T_init.new_zeros(())
+        sync_out, imu_out = None, None
+        imu_prior = None
+        if imu_seq is not None:
+            if imu_ts is None or cam_ts is None:
+                raise ValueError("imu_ts and cam_ts are required when imu_seq is provided")
+            if self.time_sync_aligner is not None:
+                sync_out = self.time_sync_aligner(cam_ts, imu_ts, lidar_ts)
+            if self.imu_preintegrator is not None:
+                aligned_cam_ts = (sync_out["cam_ts_aligned"] if sync_out is not None
+                                  else cam_ts)
+                if aligned_cam_ts.ndim == 1:
+                    aligned_cam_ts = aligned_cam_ts.unsqueeze(0)
+                t_end = aligned_cam_ts[:, -1]
+                t_start = (aligned_cam_ts[:, -2] if aligned_cam_ts.shape[-1] > 1 else
+                           t_end - self.imu_preintegrator.max_preint_sec)
+                imu_out = self.imu_preintegrator(imu_seq, imu_ts, t_start, t_end)
+                if self.use_imu_prior:
+                    delta_time = (t_end - t_start).to(dtype=imu_seq.dtype).unsqueeze(-1)
+                    rotation_prior = imu_seq[:, :, :3].mean(1) * delta_time
+                    imu_prior = torch.cat((rotation_prior, imu_out["dp"]), dim=-1)
+                    valid_prior = imu_out["valid"]
+                    if sync_out is not None:
+                        valid_prior = valid_prior & sync_out["sync_valid"]
+                    imu_prior = imu_prior * valid_prior.unsqueeze(-1)
+                    imu_prior = imu_prior.to(dtype=T_init.dtype)
+        if self.window_buffer is not None:
+            self.window_buffer.push({"image": image.detach(), "radar_pc": radar_pc.detach(),
+                                     "cam_ts": cam_ts, "imu_ts": imu_ts})
 
         for _ in range(self.N):
             layer_outputs = {}
@@ -462,7 +514,7 @@ class RCAutoCalib(nn.Module):
                 elif role == "selective_fusion":
                     output = module(*args)
                 else:
-                    reg = module(args[0], hidden=hidden)
+                    reg = module(args[0], hidden=hidden, imu_prior=imu_prior)
                     hidden = reg["hidden"]
                     T = T @ reg["T_inc"]
                     runtime_state["T"] = T
@@ -488,6 +540,12 @@ class RCAutoCalib(nn.Module):
             "match_outs": match_outs,
             "perturb_logs": perturb_logs,
         }
+        if sync_out is not None:
+            result["sync_out"] = sync_out
+        if imu_out is not None:
+            result["imu_out"] = imu_out
+        if self.window_buffer is not None:
+            result["window_size"] = len(self.window_buffer)
         if self.training and gt_T is not None:
             result.update({
                 "loss": loss_calib + self.beta * loss_match,
@@ -580,6 +638,12 @@ def build_rc_autocalib(cfg) -> RCAutoCalib:
     iterations = int(parameters.get("N", model_cfg.get("iterations", 3)))
     beta = float(parameters.get("beta", model_cfg.get("beta", 0.1)))
     lam = float(parameters.get("lam", model_cfg.get("lam", 0.75)))
+    preprocess_cfg = config.get("preprocess", {}) or {}
+    perception_cfg = config.get("perception", {}) or {}
+    imu_cfg = dict(preprocess_cfg.get("imu_preintegrator", {}))
+    sync_cfg = dict(preprocess_cfg.get("time_sync_aligner", {}))
+    obs_cfg = dict(perception_cfg.get("observability_assessor", {}))
+    window_cfg = dict(perception_cfg.get("sliding_window_buffer", {}))
 
     C = int(parameters.get("C", 256))
     img_size = tuple(parameters.get("img_size", (900, 1600)))
@@ -688,6 +752,7 @@ def build_rc_autocalib(cfg) -> RCAutoCalib:
             module_kwargs = {
                 "C": C, "hidden": int(parameters.get("hidden", 256)),
                 "N": iterations, "rot_scale": float(parameters.get("rot_scale", 0.1)),
+                "use_imu_prior": bool(parameters.get("use_imu_prior", False)),
             }
             module_kwargs.update(layer_args)
             module = RegressionHead(**module_kwargs)
@@ -707,10 +772,22 @@ def build_rc_autocalib(cfg) -> RCAutoCalib:
     if iterations < 1:
         raise ValueError("model.iterations must be at least 1")
 
+    imu_preintegrator = (IMUPreintegrator(**imu_cfg.get("args", {}))
+                         if imu_cfg.get("enabled", False) else None)
+    time_sync_aligner = (TimeSyncAligner(**sync_cfg.get("args", {}))
+                         if sync_cfg.get("enabled", False) else None)
+    observability_assessor = (ObservabilityAssessor(**obs_cfg.get("args", {}))
+                              if obs_cfg.get("enabled", False) else None)
+    window_buffer = (SlidingWindowBuffer(**window_cfg.get("args", {}))
+                     if window_cfg.get("enabled", False) else None)
+
     return RCAutoCalib(
         roles["data_transform"], roles["feature_extract"], roles["fm_fv"],
         roles["fm_bev"], roles["selective_fusion"], roles["regression_head"],
         N=iterations, beta=beta, lam=lam, graph=graph,
+        imu_preintegrator=imu_preintegrator, time_sync_aligner=time_sync_aligner,
+        observability_assessor=observability_assessor, window_buffer=window_buffer,
+        use_imu_prior=bool(parameters.get("use_imu_prior", False)),
     )
 
 
@@ -719,4 +796,6 @@ __all__ = (
     "SelectiveFusion", "RegressionHead", "RCAutoCalib",
     "build_rc_autocalib", "build_diagonal_match_mask",
     "sample_train_perturbation", "calibration_loss", "matching_loss",
+    "IMUPreintegrator", "TimeSyncAligner", "ObservabilityAssessor",
+    "SlidingWindowBuffer",
 )

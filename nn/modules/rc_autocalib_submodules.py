@@ -648,11 +648,24 @@ class ParamHead(nn.Module):
         self.trans = nn.Linear(hidden, 3)
         self.rot_scale = rot_scale
 
-    def forward(self, feat: torch.Tensor) -> Dict[str, torch.Tensor]:
-        rot_vec = self.rot(feat) * self.rot_scale
-        trans = self.trans(feat)
+    def forward(self, feat: torch.Tensor, imu_prior: Optional[torch.Tensor] = None,
+                obs_score: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
+        raw_rot = self.rot(feat)
+        raw_trans = self.trans(feat)
+        gate = None
+        if imu_prior is not None:
+            gate = torch.sigmoid(1.0 - imu_prior.abs())
+            if obs_score is not None:
+                gate = gate * obs_score.reshape(-1, 1).clamp(0.0, 1.0)
+            raw_rot = raw_rot + gate[:, :3] * imu_prior[:, :3]
+            raw_trans = raw_trans + gate[:, 3:] * imu_prior[:, 3:]
+        rot_vec = raw_rot * self.rot_scale
+        trans = raw_trans
         T_inc = to_homogeneous(rodrigues(rot_vec), trans)
-        return {"T_inc": T_inc, "rot_vec": rot_vec, "trans": trans}
+        result = {"T_inc": T_inc, "rot_vec": rot_vec, "trans": trans}
+        if gate is not None:
+            result["gate_value"] = gate
+        return result
 
 
 __all__ = (

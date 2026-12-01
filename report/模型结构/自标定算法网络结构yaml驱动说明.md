@@ -31,6 +31,33 @@ layers:
   - [-1, 1, RegressionHead, {}]
 ```
 
+可选的 IMU 运行时模块放在层图之外，由容器单独装配，不改变上述五类跟踪层的拓扑：
+
+```yaml
+parameters:
+  use_imu_prior: false
+
+preprocess:
+  time_sync_aligner:
+    enabled: false
+    args: {max_offset: 0.1, clock_offset_init: 0.0}
+  imu_preintegrator:
+    enabled: false
+    args: {gravity: 9.81, gravity_axis: 1, max_preint_sec: 0.5}
+
+perception:
+  sliding_window_buffer:
+    enabled: false
+    args: {max_frames: 20}
+  observability_assessor:
+    enabled: false
+    args: {min_rot_excitation: 0.2, min_trans_excitation: 0.5}
+```
+
+这些开关在默认配置中关闭，以兼容当前不含 IMU 与时间戳的训练数据。启用预积分后，调用需使用关键字参数提供 `imu_seq(B,T,6)`、`imu_ts(B,T)`、`cam_ts(B,T_cam)`；缺少时间戳会立即报错。容器返回 `imu_out` 与 `sync_out` 诊断，不会将它们伪装成在线初始化或可信度保证。`use_imu_prior: true` 时，回归头接收短时角增量和预积分位移作为门控先验。
+
+当前实现中的可观测性评估器是独立工具，尚未用于阻断 `T_final` 输出；滑窗仅缓存传入帧引用，不提供 LIO 轨迹、关键帧选择或 BA 优化。完整未知外参在线初始化和周期全局校正仍需数据时间同步、跨帧关联以及可用的 LIO/BA 后端，不能仅通过 YAML 开关启用。
+
 每个 layer 使用与 YOLO 相似的四元组：
 
 ```yaml
