@@ -2,9 +2,15 @@
 
 > 论文：RC-AutoCalib: An End-to-End Radar-Camera Automatic Calibration Network（arXiv:2505.22427v1）
 > 目标：在线、无标定物地估计并修正 3D 毫米波雷达与相机之间的外参（旋转 + 平移）。
-> 配套代码：`rc_autocalib_module_signatures.py`（顶层接口签名）、`rc_autocalib_submodules.py`（子模块实现）。
+> 项目内实现：`nn/modules/rc_autocalib.py`、`nn/modules/rc_autocalib_submodules.py`；
+> 网络层图见 [`cfg/rc_autocalib.yaml`](../../cfg/rc_autocalib.yaml)，YAML 解析方式见
+> [网络结构 YAML 驱动说明](自标定算法网络结构yaml驱动说明.md)；所有报告见[report/README.md](../README.md)。
 
 ## 一、输入
+
+下文是论文与接口层面的张量约定。当前实现中 `DataTransform` 生成全分辨率 FV/BEV 投影图，
+`FeatureExtractor` 再做约 8 倍下采样；特征 token 数可能因输入尺寸取整、`max_tokens` 池化而变化。
+实现接口与层图以[模块接口说明](模块接口说明.md)和[网络结构 YAML 驱动说明](自标定算法网络结构yaml驱动说明.md)为准。
 
 网络每次前向（每个迭代步）接收四类张量。符号约定：`B`=batch，`Hs,Ws = H//8, W//8`（FV 特征分辨率），`Hb,Wb`=BEV 栅格（如 200×200），`Hbs,Wbs = Hb//8, Wb//8`，`C`=特征通道（如 256），`N`=迭代步数（3）。张量按 `(B, C, H, W)` 通道优先记。
 
@@ -31,7 +37,9 @@ image / radar_pc / T_init
    → T_final
 ```
 
-顶层 = **5 个 nn.Module + 1 个迭代闭环**（闭环由最外层容器 forward 的 Python 循环实现，不是独立特征模块）。
+顶层 = **5 类功能模块 + 1 个迭代闭环**（FeatureMatching 在 FV/BEV 两路各实例化一次，
+所以层图实际有 6 个模块实例）。闭环由最外层容器 forward 控制，实际模块顺序与张量来源
+由 YAML 层图声明，而非在工厂中固定写死。
 设计针对性：BEV 抗高程噪声、FV 保语义 → 选择性融合取长补短 → MCA 解决雷达稀疏 → 显式匹配监督 + 抗噪匹配器学清对应关系。
 
 ## 三、模块（顶层 5 个）

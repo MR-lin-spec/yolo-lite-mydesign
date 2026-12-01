@@ -108,7 +108,8 @@ model = build_rc_autocalib_model(runtime_cfg)
 
 ## 相关文件
 
-- 默认结构与参数：[cfg/rc_autocalib.yaml](cfg/rc_autocalib.yaml)
-- YAML 解析与顶层模块装配：[nn/modules/rc_autocalib.py](nn/modules/rc_autocalib.py)
-- 公共构建入口：[nn/tasks.py](nn/tasks.py)
-- YOLO 单输入模型示例：[cfg/yolo26.yaml](cfg/yolo26.yaml)
+- 报告索引：[report/README.md](../README.md)
+- 默认结构与参数：[cfg/rc_autocalib.yaml](../../cfg/rc_autocalib.yaml)
+- YAML 解析与顶层模块装配：[nn/modules/rc_autocalib.py](../../nn/modules/rc_autocalib.py)
+- 公共构建入口：[nn/tasks.py](../../nn/tasks.py)
+- YOLO 单输入模型示例：[cfg/yolo26.yaml](../../cfg/yolo26.yaml)
