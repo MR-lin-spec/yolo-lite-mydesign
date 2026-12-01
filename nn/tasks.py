@@ -940,10 +940,10 @@ def guess_model_task(model):
 
 
 def build_rc_autocalib_model(cfg=None):
-    """[注册-插入] 从 cfg/rc_autocalib.yaml（或 dict/路径）构建 RCAutoCalib 容器。
+    """从 RC-AutoCalib 的声明式 layer graph YAML（或运行参数 dict）构建模型。
 
-    与 parse_model 的 YOLO 顺序模型不同，RC-AutoCalib 是多输入 + 迭代闭环，
-    因此用独立工厂装配，避免塞进 nn.Sequential。
+    RC-AutoCalib 有多输入与迭代闭环，使用专用图解析器，不进入检测模型的
+    ``parse_model`` / ``nn.Sequential`` 路径。
     """
     if cfg is None:
         cfg = Path(__file__).resolve().parent.parent / "cfg" / "rc_autocalib.yaml"

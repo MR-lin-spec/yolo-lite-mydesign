@@ -59,14 +59,22 @@ def _rodrigues_np(axis: np.ndarray, angle: float) -> np.ndarray:
 
 
 def sample_train_perturbation(rot_range: float, trans_range: float,
-                              rng: np.random.Generator) -> np.ndarray:
-    """x/y/z 三轴各自独立采样 ±rot_range/±trans_range，返回 4x4 扰动增量。"""
+                              rng: np.random.Generator):
+    """x/y/z 三轴各自独立采样 ±rot_range/±trans_range。
+
+    Returns:
+        (delta(4,4), info) —— info 记录带符号的各轴扰动量，供日志调试。
+    """
     rot_vec = rng.uniform(-abs(rot_range), abs(rot_range), size=3)
     t = rng.uniform(-abs(trans_range), abs(trans_range), size=3)
     R = _rodrigues_np(rot_vec, float(np.linalg.norm(rot_vec)))
     delta = np.eye(4, dtype=np.float64)
     delta[:3, :3], delta[:3, 3] = R, t
-    return delta
+    info = {
+        "rot_vec_deg": np.degrees(rot_vec).tolist(),
+        "trans_vec_m": t.tolist(),
+    }
+    return delta, info
 
 
 # ----------------------------------------------------------------------------
@@ -170,6 +178,10 @@ class DataTransform(nn.Module):
         self.perturb_rot_range = float(perturb_rot_range)
         self.perturb_trans_range = float(perturb_trans_range)
         self._perturb_rng = np.random.default_rng(perturb_seed)
+        self.last_perturb = {
+            "enabled": self.perturb_enabled,
+            "rot_vec_deg": None, "trans_vec_m": None, "call": 0,
+        }
         self.register_buffer("_dummy", torch.zeros(1))
 
     @staticmethod
@@ -196,10 +208,19 @@ class DataTransform(nn.Module):
         depth = self.depth(image)                                  # (B,1,H,W)
         T_used = T
         if self.training and self.perturb_enabled:
-            delta = sample_train_perturbation(
+            delta, pinfo = sample_train_perturbation(
                 self.perturb_rot_range, self.perturb_trans_range, self._perturb_rng
             )
             T_used = T @ torch.as_tensor(delta, dtype=T.dtype, device=T.device)
+            self.last_perturb = {
+                "enabled": True, "call": self.last_perturb["call"] + 1,
+                **pinfo,
+            }
+        else:
+            self.last_perturb = {
+                "enabled": False, "call": self.last_perturb["call"],
+                "rot_vec_deg": None, "trans_vec_m": None,
+            }
         r = self.radar_proj(radar_pc, T_used)                      # Eq.1/2（含训练期扰动）
         p = self.pseudo_bev(depth)                                 # Eq.3
         rgb = F.interpolate(image, size=(H, W), mode="bilinear", align_corners=False)
@@ -384,7 +405,8 @@ class RCAutoCalib(nn.Module):
                  fm_fv: FeatureMatching, fm_bev: FeatureMatching,
                  selective_fusion: SelectiveFusion,
                  regression_head: RegressionHead,
-                 N: int = 3, beta: float = 0.1, lam: float = 0.75) -> None:
+                 N: int = 3, beta: float = 0.1, lam: float = 0.75,
+                 graph: Optional[list] = None) -> None:
         super().__init__()
         self.data_transform = data_transform
         self.feature_extract = feature_extract
@@ -393,26 +415,61 @@ class RCAutoCalib(nn.Module):
         self.selective_fusion = selective_fusion
         self.regression_head = regression_head
         self.N, self.beta, self.lam = N, beta, lam
+        self.graph = graph or _default_rc_graph()
+        role_modules = {
+            "data_transform": data_transform,
+            "feature_extract": feature_extract,
+            "fm_fv": fm_fv,
+            "fm_bev": fm_bev,
+            "selective_fusion": selective_fusion,
+            "regression_head": regression_head,
+        }
+        self._layer_modules = {
+            layer["index"]: role_modules[layer["role"]] for layer in self.graph
+        }
 
     def forward(self, image: torch.Tensor, radar_pc: torch.Tensor,
                 T_init: torch.Tensor, lidar_pc: Optional[torch.Tensor] = None,
                 gt_T: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
         T, hidden = T_init, None
-        steps, match_outs = [], []
+        steps, match_outs, perturb_logs = [], [], []
         loss_calib = T_init.new_zeros(())
         loss_match = T_init.new_zeros(())
 
         for _ in range(self.N):
-            views = self.data_transform(image, radar_pc, T, lidar_pc)
-            feats = self.feature_extract(views)
-            out_fv = self.fm_fv(feats["FV_R"], feats["FV_I"],
-                                views.get("gt_match_mask_FV"))
-            out_bev = self.fm_bev(feats["BEV_R"], feats["BEV_I"],
-                                  views.get("gt_match_mask_BEV"))
-            F_sel = self.selective_fusion(out_bev["F_match"], out_fv["F_match"])
-            reg = self.regression_head(F_sel, hidden=hidden)
-            hidden = reg["hidden"]
-            T = T @ reg["T_inc"]                                    # Eq. 迭代更新
+            layer_outputs = {}
+            runtime_inputs = {
+                "image": image, "radar_pc": radar_pc,
+                "lidar_pc": lidar_pc, "gt_T": gt_T,
+            }
+            runtime_state = {"T": T}
+            matched = {}
+            reg = None
+            for layer in self.graph:
+                args = [self._resolve_source(source, layer["index"], layer_outputs,
+                                             runtime_inputs, runtime_state)
+                        for source in layer["from"]]
+                module = self._layer_modules[layer["index"]]
+                role = layer["role"]
+                if role == "data_transform":
+                    output = module(*args)
+                    perturb_logs.append(dict(module.last_perturb))
+                elif role == "feature_extract":
+                    output = module(args[0])
+                elif role in ("fm_fv", "fm_bev"):
+                    output = module(*args)
+                    matched[role] = output
+                elif role == "selective_fusion":
+                    output = module(*args)
+                else:
+                    reg = module(args[0], hidden=hidden)
+                    hidden = reg["hidden"]
+                    T = T @ reg["T_inc"]
+                    runtime_state["T"] = T
+                    output = reg
+                layer_outputs[layer["index"]] = output
+
+            out_fv, out_bev = matched["fm_fv"], matched["fm_bev"]
             steps.append(T)
             match_outs.append({"fv": out_fv, "bev": out_bev})
 
@@ -429,6 +486,7 @@ class RCAutoCalib(nn.Module):
             "T_final": T,
             "T_steps": torch.stack(steps, dim=1),
             "match_outs": match_outs,
+            "perturb_logs": perturb_logs,
         }
         if self.training and gt_T is not None:
             result.update({
@@ -438,75 +496,222 @@ class RCAutoCalib(nn.Module):
             })
         return result
 
+    @staticmethod
+    def _resolve_source(source, layer_index, layer_outputs, inputs, state):
+        if isinstance(source, int):
+            if source == -1:
+                source = layer_index - 1
+            elif source < -1:
+                source = layer_index + source
+            if source not in layer_outputs:
+                raise ValueError(f"YAML layer {layer_index} references unavailable layer {source}")
+            return layer_outputs[source]
+
+        if not isinstance(source, str):
+            raise TypeError(f"Unsupported RC-AutoCalib layer source: {source!r}")
+        if source.startswith("state."):
+            key = source.split(".", 1)[1]
+            if key not in state:
+                raise ValueError(f"Unknown runtime state reference {source!r}")
+            return state[key]
+        if source.startswith("input."):
+            source = source.split(".", 1)[1]
+        if source in inputs:
+            return inputs[source]
+
+        layer_ref, separator, output_key = source.partition(".")
+        try:
+            layer_ref = int(layer_ref)
+        except ValueError as exc:
+            raise ValueError(f"Unknown RC-AutoCalib source reference {source!r}") from exc
+        if layer_ref not in layer_outputs:
+            raise ValueError(f"YAML layer {layer_index} references unavailable layer {layer_ref}")
+        output = layer_outputs[layer_ref]
+        if separator:
+            if not isinstance(output, dict) or output_key not in output:
+                raise KeyError(f"Layer {layer_ref} has no output {output_key!r}")
+            return output[output_key]
+        return output
+
 
 # ----------------------------------------------------------------------------
-# 注册-插入：配置驱动的装配工厂
+# YAML layer graph：默认层图与模块解析
 # ----------------------------------------------------------------------------
+def _default_rc_graph():
+    return [
+        {"index": 0, "role": "data_transform", "from": ["image", "radar_pc", "state.T", "lidar_pc"]},
+        {"index": 1, "role": "feature_extract", "from": [-1]},
+        {"index": 2, "role": "fm_fv", "from": ["1.FV_R", "1.FV_I", "0.gt_match_mask_FV"]},
+        {"index": 3, "role": "fm_bev", "from": ["1.BEV_R", "1.BEV_I", "0.gt_match_mask_BEV"]},
+        {"index": 4, "role": "selective_fusion", "from": ["3.F_match", "2.F_match"]},
+        {"index": 5, "role": "regression_head", "from": [-1]},
+    ]
+
+
+def _read_yaml(path):
+    import yaml
+    with open(path, "r", encoding="utf-8") as stream:
+        return yaml.safe_load(stream)
+
+
 def build_rc_autocalib(cfg) -> RCAutoCalib:
-    """按 dict 或 YAML 路径装配 RCAutoCalib（cfg/rc_autocalib.yaml 为默认模板）。
+    """解析 RC-AutoCalib 的 ``[from, repeats, module, args]`` YAML 层图。
 
-    可直接在 cfg dict 中传入 ``depth_encoder`` / ``depth_metric`` 真实冻结模型对象；
-    YAML 中只能写几何/通道/超参，避免序列化预训练模型。
+    传入旧式运行参数 dict 时，默认层图从 ``cfg/rc_autocalib.yaml`` 读取，
+    dict 中的值只覆盖 ``parameters``。自定义网络结构需传入含 ``layers`` 的
+    dict 或 YAML 文件。冻结深度模型仍通过 dict 注入，不写入 YAML。
     """
+    default_path = Path(__file__).resolve().parents[2] / "cfg" / "rc_autocalib.yaml"
     if isinstance(cfg, (str, Path)):
-        import yaml
-        with open(cfg, "r", encoding="utf-8") as f:
-            cfg = yaml.safe_load(f)
-    cfg = dict(cfg)
-    C = int(cfg.get("C", 256))
-    img_size = tuple(cfg.get("img_size", (900, 1600)))
-    bev_size = tuple(cfg.get("bev_size", (200, 200)))
-    cam_K = torch.as_tensor(cfg.get("cam_K", [[1266., 0., 800.],
-                                              [0., 1266., 450.],
-                                              [0., 0., 1.]]), dtype=torch.float32)
-    Kp = cfg.get("bev_K_prime")
+        config = _read_yaml(cfg)
+    elif isinstance(cfg, dict):
+        config = dict(cfg)
+    else:
+        raise TypeError("cfg must be a mapping or a YAML path")
+
+    if "layers" not in config:
+        default_config = _read_yaml(default_path)
+        config = {**default_config, **config}
+
+    parameters = dict(config.get("parameters", {}))
+    parameters.update({key: value for key, value in config.items()
+                       if key not in {"parameters", "layers", "model"}})
+    model_cfg = config.get("model", {}) or {}
+    iterations = int(parameters.get("N", model_cfg.get("iterations", 3)))
+    beta = float(parameters.get("beta", model_cfg.get("beta", 0.1)))
+    lam = float(parameters.get("lam", model_cfg.get("lam", 0.75)))
+
+    C = int(parameters.get("C", 256))
+    img_size = tuple(parameters.get("img_size", (900, 1600)))
+    bev_size = tuple(parameters.get("bev_size", (200, 200)))
+    cam_K = torch.as_tensor(parameters.get(
+        "cam_K", [[1266., 0., 800.], [0., 1266., 450.], [0., 0., 1.]]
+    ), dtype=torch.float32)
+    Kp = parameters.get("bev_K_prime")
     if Kp is None:
-        Kp = make_bev_K_prime(bev_size, float(cfg.get("bev_resolution", 0.4)),
-                              tuple(cfg.get("bev_origin", (0.0, 0.0))))
+        Kp = make_bev_K_prime(
+            bev_size, float(parameters.get("bev_resolution", 0.4)),
+            tuple(parameters.get("bev_origin", (0.0, 0.0)))
+        )
     else:
         Kp = torch.as_tensor(Kp, dtype=torch.float32)
 
-    matcher_cfg = cfg.get("matcher", {})
-    matcher = None
-    if cfg.get("use_3d_matcher", True):
-        matcher = NoiseResistantMatcher(
-            tau=int(matcher_cfg.get("tau", 3)),
-            delta=float(matcher_cfg.get("delta", 0.5)),
-            ds=float(matcher_cfg.get("ds", 0.1)),
-            phi=float(matcher_cfg.get("phi", 0.1)),
-            chunk=int(matcher_cfg.get("chunk", 256)),
-        )
-    dt = DataTransform(
-        img_size=img_size, bev_size=bev_size, cam_K=cam_K, bev_K_prime=Kp,
-        depth_encoder=cfg.get("depth_encoder"), depth_metric=cfg.get("depth_metric"),
-        ground_offset=float(cfg.get("ground_offset", 0.0)),
-        pseudo_stride=int(cfg.get("pseudo_stride", 4)),
-        matcher_3d=matcher,
-        fv_max_tokens=int(cfg.get("fv_max_tokens", 1024)),
-        bev_max_tokens=int(cfg.get("bev_max_tokens", 0)),
-        # 训练期第二层扰动：与 convert 阶段共用同一套 YAML 参数
-        perturb_enabled=bool(cfg.get("perturb_enabled", False)),
-        perturb_seed=int(cfg.get("perturb_seed", 0)),
-        perturb_rot_range=float(cfg.get("perturb_rot_range", 0.0)),
-        perturb_trans_range=float(cfg.get("perturb_trans_range", 0.0)),
+    matcher_cfg = dict(parameters.get("matcher", {}))
+    shared_matcher = None
+    roles = {}
+    graph = []
+    module_names = {
+        "DataTransform": "data_transform",
+        "FeatureExtractor": "feature_extract",
+        "FeatureMatching": None,
+        "SelectiveFusion": "selective_fusion",
+        "RegressionHead": "regression_head",
+    }
+    for index, row in enumerate(config["layers"]):
+        if not isinstance(row, (list, tuple)) or len(row) != 4:
+            raise ValueError(f"layers[{index}] must be [from, repeats, module, args]")
+        sources, repeats, module_name, layer_args = row
+        if repeats != 1:
+            raise ValueError(f"layers[{index}] only supports repeats=1 for {module_name}")
+        if module_name not in module_names:
+            raise ValueError(f"Unsupported RC-AutoCalib layer module {module_name!r}")
+        if not isinstance(layer_args, dict):
+            raise TypeError(f"layers[{index}] args must be a mapping")
+        source_list = sources if isinstance(sources, list) else [sources]
+        layer_args = dict(layer_args)
+
+        if module_name == "DataTransform":
+            role = "data_transform"
+            use_matcher = bool(layer_args.pop(
+                "use_3d_matcher", parameters.get("use_3d_matcher", True)
+            ))
+            layer_matcher_cfg = dict(matcher_cfg)
+            layer_matcher_cfg.update(layer_args.pop("matcher", {}))
+            shared_matcher = NoiseResistantMatcher(
+                tau=int(layer_matcher_cfg.get("tau", 3)),
+                delta=float(layer_matcher_cfg.get("delta", 0.5)),
+                ds=float(layer_matcher_cfg.get("ds", 0.1)),
+                phi=float(layer_matcher_cfg.get("phi", 0.1)),
+                chunk=int(layer_matcher_cfg.get("chunk", 256)),
+            ) if use_matcher else None
+            module_kwargs = {
+                "img_size": img_size, "bev_size": bev_size,
+                "cam_K": cam_K, "bev_K_prime": Kp,
+                "depth_encoder": parameters.get("depth_encoder"),
+                "depth_metric": parameters.get("depth_metric"),
+                "ground_offset": float(parameters.get("ground_offset", 0.0)),
+                "pseudo_stride": int(parameters.get("pseudo_stride", 4)),
+                "matcher_3d": shared_matcher,
+                "fv_max_tokens": int(parameters.get("fv_max_tokens", 1024)),
+                "bev_max_tokens": int(parameters.get("bev_max_tokens", 0)),
+                "perturb_enabled": bool(parameters.get("perturb_enabled", False)),
+                "perturb_seed": int(parameters.get("perturb_seed", 0)),
+                "perturb_rot_range": float(parameters.get("perturb_rot_range", 0.0)),
+                "perturb_trans_range": float(parameters.get("perturb_trans_range", 0.0)),
+            }
+            module_kwargs.update(layer_args)
+            module = DataTransform(**module_kwargs)
+        elif module_name == "FeatureExtractor":
+            role = "feature_extract"
+            module_kwargs = {
+                "C": C,
+                "pretrained_semantic": bool(parameters.get("pretrained_semantic", True)),
+                "share_backbone": bool(parameters.get("share_backbone", False)),
+            }
+            module_kwargs.update(layer_args)
+            module = FeatureExtractor(**module_kwargs)
+        elif module_name == "FeatureMatching":
+            branch = str(layer_args.pop("branch", "")).lower()
+            if branch not in {"fv", "bev"}:
+                raise ValueError(f"layers[{index}] FeatureMatching args requires branch: fv|bev")
+            role = f"fm_{branch}"
+            module_kwargs = {
+                "C": C, "d_k": int(parameters.get("d_k", 64)),
+                "mlp_hidden": int(parameters.get("mlp_hidden", 256)),
+                "d_desc": int(parameters.get("d_desc", 128)),
+                "max_tokens": int(parameters.get(
+                    "fv_max_tokens" if branch == "fv" else "bev_max_tokens",
+                    1024 if branch == "fv" else 0,
+                )),
+                "matcher_3d": shared_matcher if branch == "fv" else None,
+                "use_3d_matcher": branch == "fv" and shared_matcher is not None,
+            }
+            module_kwargs.update(layer_args)
+            module = FeatureMatching(**module_kwargs)
+        elif module_name == "SelectiveFusion":
+            role = "selective_fusion"
+            module_kwargs = {"C": C, "r": int(parameters.get("r", 4))}
+            module_kwargs.update(layer_args)
+            module = SelectiveFusion(**module_kwargs)
+        else:
+            role = "regression_head"
+            module_kwargs = {
+                "C": C, "hidden": int(parameters.get("hidden", 256)),
+                "N": iterations, "rot_scale": float(parameters.get("rot_scale", 0.1)),
+            }
+            module_kwargs.update(layer_args)
+            module = RegressionHead(**module_kwargs)
+
+        if role in roles:
+            raise ValueError(f"Duplicate YAML layer role {role!r}")
+        roles[role] = module
+        graph.append({"index": index, "role": role, "from": source_list})
+        if role in {"fm_fv", "fm_bev"}:
+            graph[-1]["branch"] = role.removeprefix("fm_")
+
+    required = {"data_transform", "feature_extract", "fm_fv", "fm_bev",
+                "selective_fusion", "regression_head"}
+    missing = required - roles.keys()
+    if missing:
+        raise ValueError(f"YAML layers are missing required roles: {', '.join(sorted(missing))}")
+    if iterations < 1:
+        raise ValueError("model.iterations must be at least 1")
+
+    return RCAutoCalib(
+        roles["data_transform"], roles["feature_extract"], roles["fm_fv"],
+        roles["fm_bev"], roles["selective_fusion"], roles["regression_head"],
+        N=iterations, beta=beta, lam=lam, graph=graph,
     )
-    fe = FeatureExtractor(C=C,
-                          pretrained_semantic=bool(cfg.get("pretrained_semantic", True)),
-                          share_backbone=bool(cfg.get("share_backbone", False)))
-    common = dict(C=C, d_k=int(cfg.get("d_k", 64)),
-                  mlp_hidden=int(cfg.get("mlp_hidden", 256)),
-                  d_desc=int(cfg.get("d_desc", 128)))
-    fm_fv = FeatureMatching(max_tokens=int(cfg.get("fv_max_tokens", 1024)),
-                            matcher_3d=matcher, use_3d_matcher=True, **common)
-    fm_bev = FeatureMatching(max_tokens=int(cfg.get("bev_max_tokens", 0)),
-                             use_3d_matcher=False, **common)
-    sf = SelectiveFusion(C=C, r=int(cfg.get("r", 4)))
-    rh = RegressionHead(C=C, hidden=int(cfg.get("hidden", 256)),
-                        N=int(cfg.get("N", 3)),
-                        rot_scale=float(cfg.get("rot_scale", 0.1)))
-    return RCAutoCalib(dt, fe, fm_fv, fm_bev, sf, rh,
-                       N=int(cfg.get("N", 3)), beta=float(cfg.get("beta", 0.1)),
-                       lam=float(cfg.get("lam", 0.75)))
 
 
 __all__ = (

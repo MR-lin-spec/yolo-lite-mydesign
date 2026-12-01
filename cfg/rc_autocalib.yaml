@@ -1,40 +1,50 @@
-# RC-AutoCalib 配置模板（nuScenes 口径，900x1600 / BEV 200x200）
-# 经 nn.tasks.build_rc_autocalib_model() 装配为 RCAutoCalib 容器。
+# RC-AutoCalib layer graph. Each entry is [from, repeats, module, args].
+# Layer references use <index>.<output-key>; -1 means the previous layer output.
 
-C: 256                       # 统一特征通道
-img_size: [900, 1600]        # (H, W) 输入 RGB
-bev_size: [200, 200]         # (Hb, Wb) BEV 栅格
-cam_K:                       # 相机内参 (3,3)，F 视角使用
-  - [1266.0, 0.0, 800.0]
-  - [0.0, 1266.0, 450.0]
-  - [0.0, 0.0, 1.0]
-# 若使用自定义 K'，直接写 bev_K_prime: [[...], [...], [...]] (3x3/3x4)
-bev_resolution: 0.4          # m/pixel，用于生成 K'
-bev_origin: [0.0, 0.0]       # BEV 原点 (x, z)，相机系米
-ground_offset: 1.7           # 离地高度 = ground_offset - y（y 向下为正）
-pseudo_stride: 4             # 深度图反投影采样步长（降低伪点云数量）
+model:
+  iterations: 3
+  beta: 0.1
+  lam: 0.75
 
-fv_max_tokens: 1024          # FV MCA 最大 token 数，限制 m x m 注意力显存
-bev_max_tokens: 0            # 0 表示不压缩（BEV 8x 后约 625 token）
+parameters:
+  C: 256
+  img_size: [900, 1600]
+  bev_size: [200, 200]
+  cam_K:
+    - [1266.0, 0.0, 800.0]
+    - [0.0, 1266.0, 450.0]
+    - [0.0, 0.0, 1.0]
+  bev_resolution: 0.4
+  bev_origin: [0.0, 0.0]
+  ground_offset: 1.7
+  pseudo_stride: 4
+  fv_max_tokens: 1024
+  bev_max_tokens: 0
+  pretrained_semantic: true
+  share_backbone: false
+  d_k: 64
+  mlp_hidden: 256
+  d_desc: 128
+  r: 4
+  hidden: 256
+  rot_scale: 0.1
+  use_3d_matcher: true
+  perturb_enabled: false
+  perturb_seed: 0
+  perturb_rot_range: 0.0
+  perturb_trans_range: 0.0
+  matcher:
+    tau: 3
+    delta: 0.5
+    ds: 0.1
+    phi: 0.1
+    chunk: 256
 
-pretrained_semantic: true    # 语义支加载 ImageNet；离线调试改 false
-share_backbone: false        # FV/BEV 是否共享雷达与衍生图主干
-
-d_k: 64                      # MCA 的 K 维
-mlp_hidden: 256              # MCA / 聚合 MLP 隐维
-d_desc: 128                  # MatchHead 描述子维
-r: 4                         # 紧凑描述子降维比 C//r
-hidden: 256                  # ActionLSTM 隐维
-
-N: 3                         # 迭代步数（论文固定 3）
-beta: 0.1                    # L_total = L_calib + beta * L_matching
-lam: 0.75                    # 匹配损失正负样本平衡系数
-rot_scale: 0.1               # rot 输出小尺度系数，稳定前几步迭代
-
-use_3d_matcher: true         # FV 套挂 LiDAR 抗噪匹配器（仅训练期需要 LiDAR）
-matcher:
-  tau: 3
-  delta: 0.5
-  ds: 0.1
-  phi: 0.1
-  chunk: 256
+layers:
+  # [from, repeats, module, args]
+  - [[image, radar_pc, state.T, lidar_pc], 1, DataTransform, {}]
+  - [-1, 1, FeatureExtractor, {}]
+  - [[1.FV_R, 1.FV_I, 0.gt_match_mask_FV], 1, FeatureMatching, {branch: fv}]
+  - [[1.BEV_R, 1.BEV_I, 0.gt_match_mask_BEV], 1, FeatureMatching, {branch: bev}]
+  - [[3.F_match, 2.F_match], 1, SelectiveFusion, {}]
+  - [-1, 1, RegressionHead, {}]

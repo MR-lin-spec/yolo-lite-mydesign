@@ -10,6 +10,7 @@ CLI 显式参数优先于 YAML；未传参数全部取自 YAML。
 """
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -100,6 +101,7 @@ def load_options(argv=None):
     merged["perturb_seed"] = int(p_sec.get("seed", 0))
     merged["perturb_rot_range"] = float(p_sec.get("rot_range", 0.0))
     merged["perturb_trans_range"] = float(p_sec.get("trans_range", 0.0))
+    merged["perturb_log_enabled"] = bool(p_sec.get("log_enabled", True))
     opts = apply_cli(merged, a)
     opts.setdefault("out", None)
     opts.setdefault("epochs", 20)
@@ -164,6 +166,7 @@ def main(argv=None) -> None:
              f"device={device} epochs={o.epochs} batch_size={o.batch_size} "
              f"max_steps={o.steps or 'unlimited'} lr={o.lr} seed={o.seed}")
     log.info(f"perturb: train={'on' if o.perturb_enabled else 'off'} "
+             f"log={'on' if o.perturb_log_enabled else 'off'} "
              f"(seed={o.perturb_seed}, rot_range={o.perturb_rot_range}, "
              f"trans_range={o.perturb_trans_range})")
     if o.mode == "smoke":
@@ -213,6 +216,11 @@ def main(argv=None) -> None:
             loss.backward()
             optimizer.step()
             global_step += 1
+            if o.perturb_log_enabled:
+                logs = out.get("perturb_logs", [])
+                log.info("perturb step " + json.dumps(
+                    {"global_step": global_step, "epoch": epoch, "details": logs},
+                    ensure_ascii=False))
             log.metric(global_step, epoch=epoch,
                        loss=loss.item(), loss_calib=out["loss_calib"].item(),
                        loss_matching=out["loss_matching"].item(), dt=time.time() - t0)

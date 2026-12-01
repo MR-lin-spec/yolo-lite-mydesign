@@ -34,11 +34,12 @@ convert:
 perturb:
   # 两个独立开关：训练前（格式转换）与训练中（DataTransform）各自可控
   convert_enabled: true  # 第一层：convert_manual_calib.py 生成 T_init 时是否扰动
-  train_enabled: true    # 第二层：训练时 DataTransform 是否再扰动一次
+  train_enabled: false    # 第二层：训练时 DataTransform 是否再扰动一次
   seed: 0                # 同 seed 完全复现；换 seed 得到新扰动
   # 三个旋转轴(x/y/z)各自独立采样 ±rot_range，三个平移轴各自独立采样 ±trans_range
-  rot_range: 0.2         # 各旋转轴 ±0.2 rad（≈11.5°），正负方向都可能出现
-  trans_range: 0.5       # 各平移轴 ±0.5 m，正负方向都可能出现
+  rot_range: 0.5         # 各旋转轴 ±0.2 rad（≈11.5°），正负方向都可能出现
+  trans_range: 0.7       # 各平移轴 ±0.5 m，正负方向都可能出现
+  log_enabled: true     # 训练日志逐步打印扰动量（train.log + 终端），便于调试
 
 train:
   mode: dataset          # smoke / dataset
