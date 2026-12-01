@@ -144,6 +144,16 @@ def build_model_cfg(o, K0):
         perturb_enabled=o.perturb_enabled, perturb_seed=o.perturb_seed,
         perturb_rot_range=o.perturb_rot_range,
         perturb_trans_range=o.perturb_trans_range,
+        use_imu_prior=True,
+        preprocess={
+            "time_sync_aligner": {"enabled": True,
+                                  "args": {"max_offset": 0.05,
+                                           "clock_offset_init": 0.0}},
+            "imu_preintegrator": {"enabled": True,
+                                  "args": {"gravity": 9.81, "gravity_axis": 1,
+                                           "gravity_sign": -1.0,
+                                           "max_preint_sec": 0.5}},
+        },
     )
 
 
@@ -211,7 +221,9 @@ def main(argv=None) -> None:
                                       for k, v in batch.items()})
             optimizer.zero_grad(set_to_none=True)
             out = model(batch["image"], batch["radar"], batch["T_init"],
-                        batch.get("lidar"), batch["gt_T"])
+                        batch.get("lidar"), batch["gt_T"],
+                        imu_seq=batch.get("imu_seq"), imu_ts=batch.get("imu_ts"),
+                        cam_ts=batch.get("cam_ts"))
             loss = out["loss"]
             loss.backward()
             optimizer.step()

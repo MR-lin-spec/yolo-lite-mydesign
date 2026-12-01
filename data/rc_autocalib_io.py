@@ -256,6 +256,7 @@ def build_dataset_batch(cfg: CalibInputConfig, sample_dirs: List[Path]
                         ) -> Dict[str, Optional[torch.Tensor]]:
     """读取样本目录（支持 sample_dirs 与 flat 单帧）并组装 batch。"""
     images, radars, inits, gts, lidars = [], [], [], [], []
+    imu_sequences, imu_timestamps, camera_timestamps = [], [], []
     for sd in sample_dirs:
         sd = Path(sd)
         meta = read_sample_meta(sd, cfg.calib_name)
@@ -284,13 +285,28 @@ def build_dataset_batch(cfg: CalibInputConfig, sample_dirs: List[Path]
         lp = sd / "lidar.npy"
         if lp.exists() and cfg.use_lidar_gt:
             lidars.append(torch.from_numpy(np.load(lp).astype(np.float32)))
-    return {
+        imu_path = sd / "imu.npz"
+        if imu_path.exists():
+            with np.load(imu_path) as imu_data:
+                imu_sequences.append(torch.from_numpy(imu_data["imu_seq"].astype(np.float32)))
+                imu_timestamps.append(torch.from_numpy(imu_data["imu_ts"].astype(np.float64)))
+                camera_timestamps.append(torch.from_numpy(imu_data["cam_ts"].astype(np.float64)))
+    batch = {
         "image": torch.stack(images),
         "radar": torch.stack(radars),
         "T_init": torch.stack(inits),
         "gt_T": torch.stack(gts),
         "lidar": torch.stack(lidars) if lidars else None,
     }
+    if imu_sequences:
+        if len(imu_sequences) != len(sample_dirs):
+            raise ValueError("同一 batch 中不能混合含 IMU 与不含 IMU 的样本")
+        batch.update({
+            "imu_seq": torch.stack(imu_sequences),
+            "imu_ts": torch.stack(imu_timestamps),
+            "cam_ts": torch.stack(camera_timestamps),
+        })
+    return batch
 
 
 def ensure_minibatch(batch: Dict, min_bs: int = 2) -> Dict:

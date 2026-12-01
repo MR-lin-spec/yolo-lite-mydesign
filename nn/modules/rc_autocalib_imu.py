@@ -33,6 +33,7 @@ class IMUPreintegrator(nn.Module):
     """Midpoint IMU integration for one requested interval per batch item."""
 
     def __init__(self, gravity: float = 9.81, gravity_axis: int = 1,
+                 gravity_sign: float = 1.0,
                  gyro_noise: float = 1e-3, acc_noise: float = 1e-2,
                  bias_estimation: bool = False, static_window: int = 100,
                  static_gyro_thresh: float = 0.02, static_acc_thresh: float = 0.1,
@@ -42,6 +43,9 @@ class IMUPreintegrator(nn.Module):
             raise ValueError("gravity_axis must be 0, 1, or 2")
         self.gravity = float(gravity)
         self.gravity_axis = gravity_axis
+        if gravity_sign not in (-1.0, 1.0):
+            raise ValueError("gravity_sign must be -1.0 or 1.0")
+        self.gravity_sign = float(gravity_sign)
         self.gyro_noise = float(gyro_noise)
         self.acc_noise = float(acc_noise)
         self.bias_estimation = bool(bias_estimation)
@@ -71,7 +75,7 @@ class IMUPreintegrator(nn.Module):
                              dtype=imu_seq.dtype).expand(batch, 3)
         rotations, positions, velocities, durations, valids, statics = [], [], [], [], [], []
         gravity = torch.zeros(3, device=imu_seq.device, dtype=imu_seq.dtype)
-        gravity[self.gravity_axis] = self.gravity
+        gravity[self.gravity_axis] = self.gravity_sign * self.gravity
 
         for batch_index in range(batch):
             stamps = imu_ts[batch_index]
