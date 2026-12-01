@@ -143,6 +143,10 @@ def preprocess(args: argparse.Namespace) -> dict:
         "imu_status_counts": status_counts,
         "imu_window_sec": args.imu_window_sec,
         "imu_samples_per_window": args.imu_samples,
+        "point_ts_available": False,
+        "motion_compensation": "frame_or_constant_velocity_fallback",
+        "lio_backend": None,
+        "ba_backend": None,
         "gravity_axis": args.gravity_axis,
         "gravity_sign": args.gravity_sign,
         "T_camera_lidar": T_lidar_to_camera.tolist(),
@@ -207,10 +211,8 @@ def preprocess(args: argparse.Namespace) -> dict:
             "extrinsic_direction": f"{args.lidar_name}->camera:{args.camera_name}",
             "sync_delta_ms": sync_delta * 1000.0,
             "imu_interpolated": True,
-            "imu_source_rate_hz_approx": float(1.0 / np.median(np.diff(imu_ts))),
-            "imu_valid_status": args.valid_imu_status,
-            "gravity_axis": args.gravity_axis,
-            "gravity_sign": args.gravity_sign,
+            "point_ts_available": False,
+            "motion_compensation_mode": "frame_fallback",
             "perturbation": perturb,
         }
         (sample_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")

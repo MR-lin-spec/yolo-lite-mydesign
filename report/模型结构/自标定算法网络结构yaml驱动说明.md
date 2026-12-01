@@ -140,3 +140,5 @@ model = build_rc_autocalib_model(runtime_cfg)
 - YAML 解析与顶层模块装配：[nn/modules/rc_autocalib.py](../../nn/modules/rc_autocalib.py)
 - 公共构建入口：[nn/tasks.py](../../nn/tasks.py)
 - YOLO 单输入模型示例：[cfg/yolo26.yaml](../../cfg/yolo26.yaml)
+
+当前实现已包含可观测性评估、运动去畸变、厂外参初始化骨架、跨帧状态机、滑窗和周期校正骨架，并可由 YAML 控制启停。容器会返回 `deskew_out`、`obs_out`、`state_out` 和 `refiner_out`；状态机可阻断或重初始化跟踪，但不能把本次缺失逐点时间戳、LIO/BA 后端或真实手眼外参的外参声明为已验证精度。完整未知外参在线初始化和周期全局校正仍需逐点扫描时间、跨帧关联和可用 LIO/BA 后端，不能仅通过 YAML 开关产生真实收敛结果。

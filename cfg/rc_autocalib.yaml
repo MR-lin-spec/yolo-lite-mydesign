@@ -77,6 +77,39 @@ perception:
       max_cond_number: 10000.0
       min_keyframes: 5
       score_weights: {rot: 0.3, trans: 0.2, match: 0.3, cond: 0.2}
+  motion_compensator:
+    enabled: false
+    args:
+      sweep_duration: 0.1
+      mode: per_point
+      use_constant_velocity_fallback: true
+      max_compensation_sec: 0.2
+  multi_frame_initializer:
+    enabled: false
+    args:
+      window_size: 10
+      min_window: 5
+      min_obs_score: 0.5
+      use_bundle_adjustment: true
+      frozen_imu_extrinsic: true
+  temporal_state_manager:
+    enabled: false
+    args:
+      hidden_dim: 256
+      init_frames_required: 5
+      reinit_match_thresh: 0.2
+      reinit_consecutive_frames: 5
+      smooth_lambda: 0.1
+  global_refiner:
+    enabled: false
+    args:
+      trigger_distance: 200.0
+      trigger_time: 60.0
+      trigger_on_stop: true
+      trigger_on_loop: true
+      min_interval_s: 30.0
+      accept_rot_thresh: 0.02
+      accept_trans_thresh: 0.05
 
 layers:
   # [from, repeats, module, args]

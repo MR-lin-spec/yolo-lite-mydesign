@@ -84,4 +84,4 @@ python main.py \
   --steps 20
 ```
 
-当前训练目标仍依赖静态 `gt_T`，训练初值扰动用于学习标签附近的修正。`ObservabilityAssessor` 尚未并入模型输出门控；此预处理不包含运动去畸变、LIO、在线手眼初始化或周期 BA 全局校正。单序列样本适合先做数据通路和小规模冒烟验证，不足以说明模型获得泛化标定能力。
+当前训练目标仍依赖静态 `gt_T`，训练初值扰动用于学习标签附近的修正。新增的 `ObservabilityAssessor` 已接入容器前向并可输出逐 batch `can_output/failure_reason`；训练中若启用去畸变模块，则容器会消费 `point_ts` 或使用帧级常速度回退。`MotionCompensator`、`MultiFrameInitializer`、`TemporalStateManager` 和 `GlobalRefiner` 已具备可运行骨架，但当前 PCD 未提供逐点扫描时间戳，且序列未接入真实 LIO/BA 后端，因此只能做帧级回退、厂外参先验和未触发校正，不能据此宣称在线初始化或周期全局校正精度。单序列样本适合先做数据通路和小规模冒烟验证，不足以说明模型获得泛化标定能力。

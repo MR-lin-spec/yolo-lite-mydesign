@@ -41,7 +41,16 @@ from .rc_autocalib_submodules import (
     SemanticFuse,
     make_bev_K_prime,
 )
-from .rc_autocalib_imu import IMUPreintegrator, ObservabilityAssessor, SlidingWindowBuffer, TimeSyncAligner
+from .rc_autocalib_imu import (
+    GlobalRefiner,
+    IMUPreintegrator,
+    MotionCompensator,
+    MultiFrameInitializer,
+    ObservabilityAssessor,
+    SlidingWindowBuffer,
+    TemporalStateManager,
+    TimeSyncAligner,
+)
 
 
 # ----------------------------------------------------------------------------
@@ -420,6 +429,10 @@ class RCAutoCalib(nn.Module):
                  time_sync_aligner: Optional[nn.Module] = None,
                  observability_assessor: Optional[nn.Module] = None,
                  window_buffer: Optional[SlidingWindowBuffer] = None,
+                 motion_compensator: Optional[nn.Module] = None,
+                 initializer: Optional[nn.Module] = None,
+                 state_manager: Optional[nn.Module] = None,
+                 global_refiner: Optional[nn.Module] = None,
                  use_imu_prior: bool = False) -> None:
         super().__init__()
         self.data_transform = data_transform
@@ -434,6 +447,10 @@ class RCAutoCalib(nn.Module):
         self.observability_assessor = observability_assessor
         self.window_buffer = window_buffer
         self.use_imu_prior = bool(use_imu_prior)
+        self.motion_compensator = motion_compensator
+        self.initializer = initializer
+        self.state_manager = state_manager
+        self.global_refiner = global_refiner
         self.graph = graph or _default_rc_graph()
         role_modules = {
             "data_transform": data_transform,
@@ -460,6 +477,7 @@ class RCAutoCalib(nn.Module):
         loss_calib = T_init.new_zeros(())
         loss_match = T_init.new_zeros(())
         sync_out, imu_out = None, None
+        deskew_out, obs_out, init_out, state_out, refiner_out = None, None, None, None, None
         imu_prior = None
         if imu_seq is not None:
             if imu_ts is None or cam_ts is None:
@@ -484,6 +502,11 @@ class RCAutoCalib(nn.Module):
                         valid_prior = valid_prior & sync_out["sync_valid"]
                     imu_prior = imu_prior * valid_prior.unsqueeze(-1)
                     imu_prior = imu_prior.to(dtype=T_init.dtype)
+        if self.motion_compensator is not None:
+            deskew_out = self.motion_compensator(radar_pc, point_ts=point_ts,
+                                                 dR_frame=(imu_out or {}).get("dR"),
+                                                 dp_frame=(imu_out or {}).get("dp"))
+            radar_pc = deskew_out["radar_pc_deskewed"]
         if self.window_buffer is not None:
             self.window_buffer.push({"image": image.detach(), "radar_pc": radar_pc.detach(),
                                      "cam_ts": cam_ts, "imu_ts": imu_ts})
@@ -534,6 +557,22 @@ class RCAutoCalib(nn.Module):
                             out["gt_match"], self.lam
                         )
 
+        if self.observability_assessor is not None:
+            if imu_out is not None:
+                dR_seq = imu_out["dR"].unsqueeze(1)
+                dp_seq = imu_out["dp"].unsqueeze(1)
+            else:
+                dR_seq = torch.eye(3, dtype=T.dtype, device=T.device).expand(T.shape[0], 1, 3, 3)
+                dp_seq = torch.zeros(T.shape[0], 1, 3, dtype=T.dtype, device=T.device)
+            keyframes = len(self.window_buffer) if self.window_buffer is not None else 1
+            obs_out = self.observability_assessor(dR_seq, dp_seq,
+                                                  sync_out=sync_out,
+                                                  deskew_out=deskew_out,
+                                                  keyframe_count=keyframes)
+        if self.state_manager is not None:
+            state_out = self.state_manager(T_pred_prev=T,
+                                           dT_imu=(imu_out or {}).get("dR", None),
+                                           obs_out=obs_out)
         result = {
             "T_final": T,
             "T_steps": torch.stack(steps, dim=1),
@@ -544,6 +583,16 @@ class RCAutoCalib(nn.Module):
             result["sync_out"] = sync_out
         if imu_out is not None:
             result["imu_out"] = imu_out
+        if deskew_out is not None:
+            result["deskew_out"] = deskew_out
+        if obs_out is not None:
+            result["obs_out"] = obs_out
+        if init_out is not None:
+            result["init_out"] = init_out
+        if state_out is not None:
+            result["state_out"] = state_out
+        if refiner_out is not None:
+            result["refiner_out"] = refiner_out
         if self.window_buffer is not None:
             result["window_size"] = len(self.window_buffer)
         if self.training and gt_T is not None:
@@ -615,7 +664,7 @@ def _read_yaml(path):
 def build_rc_autocalib(cfg) -> RCAutoCalib:
     """解析 RC-AutoCalib 的 ``[from, repeats, module, args]`` YAML 层图。
 
-    传入旧式运行参数 dict 时，默认层图从 ``cfg/rc_autocalib.yaml`` 读取，
+    传入旧式运行参数 dict 时，默认层图從 ``cfg/rc_autocalib.yaml`` 读取，
     dict 中的值只覆盖 ``parameters``。自定义网络结构需传入含 ``layers`` 的
     dict 或 YAML 文件。冻结深度模型仍通过 dict 注入，不写入 YAML。
     """
@@ -644,6 +693,10 @@ def build_rc_autocalib(cfg) -> RCAutoCalib:
     sync_cfg = dict(preprocess_cfg.get("time_sync_aligner", {}))
     obs_cfg = dict(perception_cfg.get("observability_assessor", {}))
     window_cfg = dict(perception_cfg.get("sliding_window_buffer", {}))
+    motion_cfg = dict(perception_cfg.get("motion_compensator", {}))
+    init_cfg = dict(perception_cfg.get("multi_frame_initializer", {}))
+    state_cfg = dict(perception_cfg.get("temporal_state_manager", {}))
+    refiner_cfg = dict(perception_cfg.get("global_refiner", {}))
 
     C = int(parameters.get("C", 256))
     img_size = tuple(parameters.get("img_size", (900, 1600)))
@@ -780,6 +833,14 @@ def build_rc_autocalib(cfg) -> RCAutoCalib:
                               if obs_cfg.get("enabled", False) else None)
     window_buffer = (SlidingWindowBuffer(**window_cfg.get("args", {}))
                      if window_cfg.get("enabled", False) else None)
+    motion_compensator = (MotionCompensator(**motion_cfg.get("args", {}))
+                          if motion_cfg.get("enabled", False) else None)
+    initializer = (MultiFrameInitializer(**init_cfg.get("args", {}))
+                   if init_cfg.get("enabled", False) else None)
+    state_manager = (TemporalStateManager(**state_cfg.get("args", {}))
+                     if state_cfg.get("enabled", False) else None)
+    global_refiner = (GlobalRefiner(**refiner_cfg.get("args", {}))
+                      if refiner_cfg.get("enabled", False) else None)
 
     return RCAutoCalib(
         roles["data_transform"], roles["feature_extract"], roles["fm_fv"],
@@ -787,6 +848,8 @@ def build_rc_autocalib(cfg) -> RCAutoCalib:
         N=iterations, beta=beta, lam=lam, graph=graph,
         imu_preintegrator=imu_preintegrator, time_sync_aligner=time_sync_aligner,
         observability_assessor=observability_assessor, window_buffer=window_buffer,
+        motion_compensator=motion_compensator, initializer=initializer,
+        state_manager=state_manager, global_refiner=global_refiner,
         use_imu_prior=bool(parameters.get("use_imu_prior", False)),
     )
 
@@ -797,5 +860,5 @@ __all__ = (
     "build_rc_autocalib", "build_diagonal_match_mask",
     "sample_train_perturbation", "calibration_loss", "matching_loss",
     "IMUPreintegrator", "TimeSyncAligner", "ObservabilityAssessor",
-    "SlidingWindowBuffer",
+    "SlidingWindowBuffer", "DepthEstimator", "RadarProjector",
 )

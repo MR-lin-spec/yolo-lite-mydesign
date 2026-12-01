@@ -154,6 +154,18 @@ def build_model_cfg(o, K0):
                                            "gravity_sign": -1.0,
                                            "max_preint_sec": 0.5}},
         },
+        perception={
+            "sliding_window_buffer": {"enabled": True, "args": {"max_frames": 20}},
+            "observability_assessor": {"enabled": True,
+                                       "args": {"min_rot_excitation": 0.2,
+                                                "min_trans_excitation": 0.5,
+                                                "min_match_inlier_ratio": 0.3,
+                                                "max_cond_number": 10000.0,
+                                                "min_keyframes": 5}},
+            "motion_compensator": {"enabled": True,
+                                   "args": {"mode": "frame",
+                                            "use_constant_velocity_fallback": True}},
+        },
     )
 
 
