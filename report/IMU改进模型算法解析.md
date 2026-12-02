@@ -309,14 +309,16 @@ $PY yololite/main.py \
   --name smoke_updated
 ```
 
-预期日志包含：
+预期日志包含每个 epoch 一条汇总：
 
 ```text
-step=1 ... loss_smooth=0.0 loss_init=0.0 loss_obs≈0.23 loss_deskew=1.0 can_output=0.0
+epoch summary {"epoch":1, "batches":2, "loss":..., "loss_obs":≈0.23,
+  "loss_deskew":1.0, "can_output":0.0, "imu_used":true,
+  "imu_prior_active":true, "fallback_counts":{...}}
 done.
 ```
 
-`can_output=0` 表示当前弱激励数据未通过可观测性门槛，`T_final=None`；这是门控生效。
+`can_output=0` 表示当前弱激励数据未通过可观测性门槛。训练 profile 的 `strict_output=false` 会记录 `output_gated`/`strict_output_disabled` 并继续带出 `T_pred` 供可视化；部署 profile 的 `strict_output=true` 会令 `T_final=None`。
 
 ### 3.4 真实预处理数据：full profile（5 帧连续，触发初始化）
 
@@ -333,11 +335,12 @@ $PY yololite/main.py \
   --name smoke_deploy
 ```
 
-预期关键日志：
+预期关键日志（按 epoch 汇总，status 为该 epoch 内各 step 的分布）：
 
 ```text
-step=1 ... init_status=insufficient_keyframes refiner_status=not_triggered
-step=5 ... init_status=insufficient_excitation refiner_status=lio_failed
+epoch summary {"epoch":1, "init_status":{"insufficient_keyframes":4,
+  "insufficient_excitation":1}, "refiner_status":{"not_triggered":1,
+  "lio_failed":4}, "fallback_counts":{...}}
 done.
 ```
 
@@ -393,7 +396,7 @@ delta = out["delta_T"]      # T_pred @ inv(T_base)
 - **前向/部署**：可以只给 `image`、`radar_pc`、`imu_seq`、`imu_ts`、`cam_ts`（`T_init=None`），代码能跑通，但只有在线初始化通过 `T_init_valid` 与可观测性门控后才输出可信 `T_final`；否则应视为回退。
 - **当前数据**：`point_ts_available=false`，时间 offset 退化为固定值，初始化器因激励不足返回 `insufficient_*`，周期校正返回 `lio_failed`，所以“能跑通”不等于“独立标定成功”。
 
-每步 `train.log` 的 `fallback step` JSON 会列出实际回退码。可视化 `metrics.json` 与 `11_runtime_diagnostics.png` 也会保存 before/after 的 `T_source`、`can_output`、初始化/校正状态和回退列表。
+`train.log` 每个 epoch 输出一条 `epoch summary` JSON，`fallback_counts` 汇总该 epoch 内实际回退码，`fallback_reasons` 保留每个回退码首次出现的原因。可视化 `metrics.json` 与 `11_runtime_diagnostics.png` 也会保存 before/after 的 `T_source`、`can_output`、初始化/校正状态和回退列表。
 
 可视化命令（sample_dirs + IMU）：
 

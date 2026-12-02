@@ -43,9 +43,9 @@ class CalibLogger:
     def error(self, msg: str) -> None:
         self.logger.error(msg)
 
-    def metric(self, step: int, **values) -> None:
-        """写一行 CSV，并同步打印到终端与日志文件。"""
-        row = {"step": step}
+    def metric(self, epoch: int, **values) -> None:
+        """写一行 epoch 级 CSV，并同步打印到终端与日志文件。"""
+        row = {"epoch": epoch}
         row.update({
             k: (round(float(v), 6) if isinstance(v, float) else v)
             for k, v in values.items()

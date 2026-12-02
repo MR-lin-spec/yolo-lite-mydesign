@@ -114,7 +114,7 @@ CLI 显式参数
 
 - 预处理样本 `meta.json` 中的 `T_init` 是当前 `gt_T` 叠加扰动的训练初值；`gt_T` 用于训练损失和可视化指标。当前数据**不是**未知外参的独立标定数据。
 - 数据加载器和模型已允许 `T_init` 缺失：会以单位阵启动并记录 `identity_init_fallback`；但只有在线初始化通过门控后才输出可信 `T_final`。纯部署可直接调用 `model(image, radar, None, imu_seq=..., imu_ts=..., cam_ts=...)`。
-- 每步训练日志包含 `fallback step` JSON，列出 `time_sync_fixed_offset`、`deskew_frame_fallback`、`initializer_rejected`、`refiner_fallback`、`output_gated` 等回退码；跑通日志不等于收敛成功。
+- 训练日志按 epoch 汇总：每个 epoch 输出一条 `epoch summary` JSON，包含平均损失、`can_output`、`imu_used`、`imu_prior_active`、状态分布及 `time_sync_fixed_offset`、`deskew_frame_fallback`、`output_gated` 等回退码计数；`results.csv` 也按 epoch 记录。跑通日志不等于收敛成功。
 - `visualize: true` 时训练结束自动在 `<run_dir>/vis` 输出可视化，若失败会直接报错而不再静默跳过。显示点云会自动从采集序列读取原始 PCD 全量（本批约 84713 点），模型输入仍用抽稀后的 `radar.npy`（4096 点）。支持 `sample_dirs`、IMU 和 `--pcd-dir` 的独立可视化入口：
 
 ```bash

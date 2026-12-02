@@ -13,6 +13,7 @@ import argparse
 import json
 import sys
 import time
+from collections import Counter, defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -271,6 +272,19 @@ def main(argv=None) -> None:
     global_step = 0
     stop = False
     for epoch in range(1, o.epochs + 1):
+        epoch_start = time.time()
+        epoch_loss = defaultdict(float)
+        fallback_counts = Counter()
+        fallback_reasons = {}
+        init_counts = Counter()
+        refiner_counts = Counter()
+        init_sources = Counter()
+        perturb_enabled_count = 0
+        imu_used_count = 0
+        imu_prior_active_count = 0
+        t_final_none_count = 0
+        batch_count = 0
+
         if o.mode == "smoke":
             epoch_batches = [None]
         else:
@@ -284,11 +298,11 @@ def main(argv=None) -> None:
                     return 0.0
                 samples = sorted(samples, key=stamp)
             epoch_batches = [samples[i:i + bs] for i in range(0, len(samples), bs)]
+
         for batch_index, batch_dirs in enumerate(epoch_batches):
             if max_steps is not None and global_step >= max_steps:
                 stop = True
                 break
-            t0 = time.time()
             if o.mode == "smoke":
                 batch = build_smoke_batch(input_cfg)
             else:
@@ -305,30 +319,64 @@ def main(argv=None) -> None:
             loss.backward()
             optimizer.step()
             global_step += 1
+            batch_count += 1
+
+            epoch_loss["loss"] += float(loss.item())
+            for key in ("loss_calib", "loss_matching", "loss_smooth",
+                        "loss_init", "loss_obs", "loss_deskew"):
+                value = out.get(key, loss.new_zeros(()))
+                epoch_loss[key] += float(value.item())
+            epoch_loss["can_output"] += float(out["can_output"].float().mean().item())
+
+            init_status = str((out.get("init_out") or {}).get("init_status", "none"))
+            refiner_status = str((out.get("refiner_out") or {}).get("refiner_status", "none"))
+            init_counts[init_status] += 1
+            refiner_counts[refiner_status] += 1
+            init_sources[str(out.get("init_source", "unknown"))] += 1
+            imu_used_count += int(bool(out.get("imu_used", False)))
+            imu_prior_active_count += int(bool(out.get("imu_prior_active", False)))
+            t_final_none_count += int(out.get("T_final") is None)
+
+            for fallback in out.get("fallbacks", []):
+                code = str(fallback.get("code", "unknown"))
+                fallback_counts[code] += 1
+                if code not in fallback_reasons:
+                    fallback_reasons[code] = fallback.get("reason", "")
             if o.perturb_log_enabled:
-                logs = out.get("perturb_logs", [])
-                log.info("perturb step " + json.dumps(
-                    {"global_step": global_step, "epoch": epoch, "details": logs},
-                    ensure_ascii=False))
-            log.info("fallback step " + json.dumps(
-                {"global_step": global_step, "epoch": epoch,
-                 "init_source": out.get("init_source", "unknown"),
-                 "imu_used": out.get("imu_used", False),
-                 "imu_prior_active": out.get("imu_prior_active", False),
-                 "T_final_none": out.get("T_final") is None,
-                 "fallbacks": out.get("fallbacks", [])},
-                ensure_ascii=False))
-            log.metric(global_step, epoch=epoch,
-                       loss=loss.item(), loss_calib=out["loss_calib"].item(),
-                       loss_matching=out["loss_matching"].item(),
-                       loss_smooth=float(out.get("loss_smooth", loss.new_zeros(())).item()),
-                       loss_init=float(out.get("loss_init", loss.new_zeros(())).item()),
-                       loss_obs=float(out.get("loss_obs", loss.new_zeros(())).item()),
-                       loss_deskew=float(out.get("loss_deskew", loss.new_zeros(())).item()),
-                       can_output=float(out["can_output"].float().mean().item()),
-                       init_status=out.get("init_out", {}).get("init_status", "none"),
-                       refiner_status=out.get("refiner_out", {}).get("refiner_status", "none"),
-                       dt=time.time() - t0)
+                perturb_enabled_count += sum(
+                    1 for item in out.get("perturb_logs", []) if item.get("enabled"))
+
+        summary = {
+            "epoch": epoch, "global_step": global_step,
+            "batches": batch_count,
+            "init_source": dict(init_sources),
+            "init_status": dict(init_counts),
+            "refiner_status": dict(refiner_counts),
+            "imu_used": bool(imu_used_count),
+            "imu_prior_active": bool(imu_prior_active_count),
+            "T_final_none_rate": (t_final_none_count / batch_count) if batch_count else 0.0,
+            "fallback_counts": dict(fallback_counts),
+            "fallback_reasons": fallback_reasons,
+            "perturb_enabled_count": perturb_enabled_count,
+            "dt": time.time() - epoch_start,
+        }
+        for key in ("loss", "loss_calib", "loss_matching", "loss_smooth",
+                    "loss_init", "loss_obs", "loss_deskew", "can_output"):
+            summary[key] = epoch_loss[key] / batch_count if batch_count else 0.0
+        log.info("epoch summary " + json.dumps(summary, ensure_ascii=False))
+        log.metric(epoch, batches=batch_count,
+                   loss=summary["loss"], loss_calib=summary["loss_calib"],
+                   loss_matching=summary["loss_matching"],
+                   loss_smooth=summary["loss_smooth"], loss_init=summary["loss_init"],
+                   loss_obs=summary["loss_obs"], loss_deskew=summary["loss_deskew"],
+                   can_output=summary["can_output"],
+                   imu_used=summary["imu_used"],
+                   imu_prior_active=summary["imu_prior_active"],
+                   T_final_none_rate=summary["T_final_none_rate"],
+                   init_status=json.dumps(summary["init_status"], ensure_ascii=False),
+                   refiner_status=json.dumps(summary["refiner_status"], ensure_ascii=False),
+                   fallback_counts=json.dumps(summary["fallback_counts"], ensure_ascii=False),
+                   dt=summary["dt"])
         log.info(f"epoch {epoch}/{o.epochs} finished (global_step={global_step})")
         if stop:
             log.info(f"reached max_steps={max_steps}, stop training")

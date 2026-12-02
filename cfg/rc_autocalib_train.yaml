@@ -14,7 +14,7 @@ model:
 # 训练编排参数（main.py 读取）；等价于原来 experiment YAML 的 train/data 段。
 train:
   mode: dataset
-  epochs: 100
+  epochs: 10
   steps: 0               # 0=按 epochs 跑满；>0 是全局 step 上限，会提前停止
   batch_size: 2
   img_h: 128
