@@ -84,4 +84,17 @@ python main.py \
   --steps 20
 ```
 
-当前训练目标仍依赖静态 `gt_T`，训练初值扰动用于学习标签附近的修正。新增的 `ObservabilityAssessor` 已接入容器前向并可输出逐 batch `can_output/failure_reason`；训练中若启用去畸变模块，则容器会消费 `point_ts` 或使用帧级常速度回退。`MotionCompensator`、`MultiFrameInitializer`、`TemporalStateManager` 和 `GlobalRefiner` 已具备可运行骨架，但当前 PCD 未提供逐点扫描时间戳，且序列未接入真实 LIO/BA 后端，因此只能做帧级回退、厂外参先验和未触发校正，不能据此宣称在线初始化或周期全局校正精度。单序列样本适合先做数据通路和小规模冒烟验证，不足以说明模型获得泛化标定能力。
+现在也可以用分层 profile 直接构建模型：
+
+```bash
+conda activate yolo26deep
+python main.py \
+  --data-dir train/xhf003_202611261709_m/rc_autocalib_imu_preprocessed \
+  --mode dataset --layout sample_dirs \
+  --model-config cfg/rc_autocalib_train.yaml \
+  --steps 2 --clip-len 5 --img-h 128 --img-w 224 --fv-max-tokens 64
+```
+
+`--model-config` 选择 `cfg/rc_autocalib_train.yaml`（预积分+观测评估+新增损失）或 `cfg/rc_autocalib_deploy.yaml`（在线初始化+状态机+周期校正）；`--clip-len` 按时间排序分组，但滑窗仍按每次 forward 累积一帧。训练日志新增 `loss_smooth/loss_init/loss_obs/loss_deskew`、`can_output`、`init_status` 与 `refiner_status`。
+
+当前训练目标仍依赖静态 `gt_T`，训练初值扰动用于学习标签附近的修正。`ObservabilityAssessor` 已接收匹配内点率、信息矩阵条件数与迭代收敛量，`can_output=False` 时 `T_final=None`。`MotionCompensator` 已实现逐点/逐环/帧级插值，但当前 PCD 没有 `point_ts`，训练 profile 走 `frame` 模式与常速度回退；`MultiFrameInitializer` 已实现 LIO 退化、手眼闭式解与 BA 精化，但没有厂外相机-IMU/雷达-IMU 外参或真实跨模态对应时会返回 `insufficient_*`/`factory_prior`，不会输出可信绝对外参；`GlobalRefiner` 无后端/匹配时返回 `lio_failed`。单序列 80 个样本只适合数据通路和小规模冒烟验证，不足以说明泛化标定能力或端到端精度。

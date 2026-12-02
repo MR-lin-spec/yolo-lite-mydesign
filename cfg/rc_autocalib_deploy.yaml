@@ -1,0 +1,18 @@
+# Deployment profile: full three-stage pipeline.
+model:
+  profile: full
+  init_mode: online
+  strict_output: true
+  enable_preprocess: true
+  enable_initializer: true
+  enable_global_refiner: true
+  enable_observability: true
+
+initializer:
+  enabled: true
+
+state_machine:
+  enabled: true
+
+refiner:
+  enabled: true

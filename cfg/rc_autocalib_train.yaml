@@ -1,0 +1,20 @@
+# Training profile: preprocess + observability, no online init / global refine.
+model:
+  profile: tracking_only
+  init_mode: factory
+  strict_output: false
+  enable_preprocess: true
+  enable_initializer: false
+  enable_global_refiner: false
+  enable_observability: true
+
+loss:
+  enabled: true
+  args:
+    beta: 0.1
+    lam: 0.75
+    lambda_smooth: 0.1
+    lambda_init: 0.5
+    lambda_obs: 0.05
+    lambda_deskew: 0.1
+    smooth_use_adaptive_weight: true

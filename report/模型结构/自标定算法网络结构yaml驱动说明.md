@@ -56,7 +56,7 @@ perception:
 
 这些开关在默认配置中关闭，以兼容当前不含 IMU 与时间戳的训练数据。启用预积分后，调用需使用关键字参数提供 `imu_seq(B,T,6)`、`imu_ts(B,T)`、`cam_ts(B,T_cam)`；缺少时间戳会立即报错。容器返回 `imu_out` 与 `sync_out` 诊断，不会将它们伪装成在线初始化或可信度保证。`use_imu_prior: true` 时，回归头接收短时角增量和预积分位移作为门控先验。
 
-当前实现中的可观测性评估器是独立工具，尚未用于阻断 `T_final` 输出；滑窗仅缓存传入帧引用，不提供 LIO 轨迹、关键帧选择或 BA 优化。完整未知外参在线初始化和周期全局校正仍需数据时间同步、跨帧关联以及可用的 LIO/BA 后端，不能仅通过 YAML 开关启用。
+当前可观测性评估器已接入状态机：`can_output=False` 时 `strict_output=true` 会使 `T_final=None`。滑窗提供窗口读取、IMU 窗口、累计里程和停车检测；初始化器与周期校正器已具备轻量 LIO、手眼和 BA 实现，但完整未知外参在线初始化和周期全局校正仍需真实跨帧关联、厂外 IMU 外参以及可用的 LIO/BA 后端，不能仅通过 YAML 开关保证精度。
 
 每个 layer 使用与 YOLO 相似的四元组：
 
@@ -141,4 +141,4 @@ model = build_rc_autocalib_model(runtime_cfg)
 - 公共构建入口：[nn/tasks.py](../../nn/tasks.py)
 - YOLO 单输入模型示例：[cfg/yolo26.yaml](../../cfg/yolo26.yaml)
 
-当前实现已包含可观测性评估、运动去畸变、厂外参初始化骨架、跨帧状态机、滑窗和周期校正骨架，并可由 YAML 控制启停。容器会返回 `deskew_out`、`obs_out`、`state_out` 和 `refiner_out`；状态机可阻断或重初始化跟踪，但不能把本次缺失逐点时间戳、LIO/BA 后端或真实手眼外参的外参声明为已验证精度。完整未知外参在线初始化和周期全局校正仍需逐点扫描时间、跨帧关联和可用 LIO/BA 后端，不能仅通过 YAML 开关产生真实收敛结果。
+当前实现已包含可观测性评估、运动去畸变、手眼/BA 初始化、跨帧状态机、滑窗和周期校正，并可由 YAML profile 控制启停。容器会返回 `deskew_out`、`obs_out`、`state_out`、`init_out`、`refiner_out`、`delta_T`、`can_output` 与 `T_final`；状态机可阻断或重初始化跟踪，但不能把本次缺失逐点时间戳、LIO/BA 后端或真实厂外 IMU 外参的结果声明为已验证精度。完整未知外参在线初始化和周期全局校正仍需逐点扫描时间、跨帧关联和可用 LIO/BA 后端，不能仅通过 YAML 开关产生真实收敛结果。

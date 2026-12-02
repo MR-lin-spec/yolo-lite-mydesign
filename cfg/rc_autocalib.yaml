@@ -1,10 +1,19 @@
-# RC-AutoCalib layer graph. Each entry is [from, repeats, module, args].
-# Layer references use <index>.<output-key>; -1 means the previous layer output.
+# RC-AutoCalib layered configuration.
+# layers describe the tracking graph; the remaining sections declare optional
+# stateful / conditional modules. All optional modules are disabled by default
+# so legacy image/radar checkpoints and smoke tests remain unchanged.
 
 model:
+  profile: tracking_only          # full | tracking_only | debug
   iterations: 3
   beta: 0.1
   lam: 0.75
+  init_mode: factory              # online | factory | manual
+  strict_output: true
+  enable_preprocess: false
+  enable_initializer: false
+  enable_global_refiner: false
+  enable_observability: false
 
 parameters:
   C: 256
@@ -29,11 +38,17 @@ parameters:
   hidden: 256
   rot_scale: 0.1
   use_imu_prior: false
+  imu_prior_dim: 6
+  imu_prior_fuse: gate            # add | gate | concat
+  obs_gate: true
   use_3d_matcher: true
   perturb_enabled: false
   perturb_seed: 0
   perturb_rot_range: 0.0
   perturb_trans_range: 0.0
+  T_imu_radar: null
+  T_cam_imu: null
+  T_radar_imu: null
   matcher:
     tau: 3
     delta: 0.5
@@ -41,75 +56,176 @@ parameters:
     phi: 0.1
     chunk: 256
 
-# Optional runtime IMU path. Keep disabled for the legacy image/radar dataset.
 preprocess:
   time_sync_aligner:
     enabled: false
+    type: TimeSyncAligner
     args:
       max_offset: 0.1
       clock_offset_init: 0.0
-      estimate_offset: false
+      estimate_offset: true
       rot_corr_min: 0.6
+      offset_search_step: 0.001
   imu_preintegrator:
     enabled: false
+    type: IMUPreintegrator
     args:
       gravity: 9.81
       gravity_axis: 1
+      gravity_sign: -1.0
       gyro_noise: 0.001
       acc_noise: 0.01
-      bias_estimation: false
+      bias_estimation: true
       static_window: 100
       static_gyro_thresh: 0.02
       static_acc_thresh: 0.1
       max_preint_sec: 0.5
+  motion_compensator:
+    enabled: false
+    type: MotionCompensator
+    args:
+      sweep_duration: 0.1
+      mode: per_point
+      use_constant_velocity_fallback: true
+      max_compensation_sec: 0.2
 
 perception:
   sliding_window_buffer:
     enabled: false
+    type: SlidingWindowBuffer
     args:
       max_frames: 20
+      keyframe_stride: 1
+      imu_window_sec: 0.1
+      keyframe_rot_thresh: 0.05
+      keyframe_trans_thresh: 0.3
   observability_assessor:
     enabled: false
+    type: ObservabilityAssessor
     args:
       min_rot_excitation: 0.2
       min_trans_excitation: 0.5
       min_match_inlier_ratio: 0.3
       max_cond_number: 10000.0
       min_keyframes: 5
+      min_sync_valid: true
+      converge_rot_thresh: 0.05
+      converge_trans_thresh: 0.1
       score_weights: {rot: 0.3, trans: 0.2, match: 0.3, cond: 0.2}
-  motion_compensator:
-    enabled: false
-    args:
-      sweep_duration: 0.1
-      mode: per_point
-      use_constant_velocity_fallback: true
-      max_compensation_sec: 0.2
-  multi_frame_initializer:
-    enabled: false
-    args:
-      window_size: 10
-      min_window: 5
-      min_obs_score: 0.5
-      use_bundle_adjustment: true
-      frozen_imu_extrinsic: true
-  temporal_state_manager:
-    enabled: false
-    args:
-      hidden_dim: 256
-      init_frames_required: 5
-      reinit_match_thresh: 0.2
-      reinit_consecutive_frames: 5
-      smooth_lambda: 0.1
-  global_refiner:
-    enabled: false
-    args:
-      trigger_distance: 200.0
-      trigger_time: 60.0
-      trigger_on_stop: true
-      trigger_on_loop: true
-      min_interval_s: 30.0
-      accept_rot_thresh: 0.02
-      accept_trans_thresh: 0.05
+
+initializer:
+  enabled: false
+  type: MultiFrameInitializer
+  args:
+    window_size: 10
+    min_window: 5
+    min_obs_score: 0.5
+    use_hand_eye: true
+    use_bundle_adjustment: true
+    use_ba_refine_time_offset: true
+    frozen_imu_extrinsic: true
+    residual_rot_thresh: 0.02
+    residual_trans_thresh: 0.05
+    ba_solver: {max_iter: 6, residual_thresh: 5.0}
+
+state_machine:
+  enabled: false
+  type: TemporalStateManager
+  args:
+    hidden_dim: 256
+    N_iter: 3
+    init_frames_required: 5
+    reinit_drift_rot: 0.05
+    reinit_drift_trans: 0.1
+    reinit_match_thresh: 0.2
+    reinit_consecutive_frames: 5
+    smooth_lambda: 0.1
+    max_tracking_frames: 10000
+    transitions:
+      UNINIT_to_TRACKING: {init_valid: true, obs_score_min: 0.5}
+      TRACKING_to_NEED_REINIT:
+        any_of:
+          - {drift_rot_gt: 0.05}
+          - {drift_trans_gt: 0.1}
+          - {match_inlier_lt: 0.2}
+        consecutive: 5
+      NEED_REINIT_to_UNINIT: {clear_buffer: true}
+
+refiner:
+  enabled: false
+  type: GlobalRefiner
+  args:
+    trigger_distance: 200.0
+    trigger_time: 60.0
+    trigger_on_stop: true
+    trigger_on_loop: true
+    stop_velocity_thresh: 0.01
+    loop_min_distance: 5.0
+    min_interval_s: 30.0
+    max_drift_rot: 0.05
+    max_drift_trans: 0.1
+    window_size: 10
+    min_window: 5
+    accept_rot_thresh: 0.02
+    accept_trans_thresh: 0.05
+    ba_solver: {max_iter: 6}
+
+loss:
+  enabled: true
+  args:
+    beta: 0.1
+    lam: 0.75
+    lambda_smooth: 0.1
+    lambda_init: 0.5
+    lambda_obs: 0.05
+    lambda_deskew: 0.1
+    smooth_use_adaptive_weight: true
+
+profiles:
+  full:
+    model:
+      profile: full
+      init_mode: online
+      enable_preprocess: true
+      enable_initializer: true
+      enable_global_refiner: true
+      enable_observability: true
+      strict_output: true
+    preprocess:
+      time_sync_aligner: {enabled: true}
+      imu_preintegrator: {enabled: true}
+      motion_compensator: {enabled: true}
+    perception:
+      sliding_window_buffer: {enabled: true}
+      observability_assessor: {enabled: true}
+    initializer: {enabled: true}
+    state_machine: {enabled: true}
+    refiner: {enabled: true}
+  tracking_only:
+    model:
+      profile: tracking_only
+      init_mode: factory
+      enable_preprocess: true
+      enable_observability: true
+      enable_initializer: false
+      enable_global_refiner: false
+    preprocess:
+      time_sync_aligner: {enabled: true}
+      imu_preintegrator: {enabled: true}
+      motion_compensator: {enabled: true}
+    perception:
+      sliding_window_buffer: {enabled: true}
+      observability_assessor: {enabled: true}
+    state_machine: {enabled: true}
+  debug:
+    model:
+      profile: debug
+      init_mode: factory
+      enable_preprocess: false
+      enable_observability: false
+      enable_initializer: false
+      enable_global_refiner: false
+      strict_output: false
 
 layers:
   # [from, repeats, module, args]

@@ -90,6 +90,8 @@ def load_options(argv=None):
     add("--disp-w", type=int)
     add("--display-points", type=int)
     add("--model-points", type=int)
+    add("--model-config", help="RC-AutoCalib 分层结构/超参 YAML")
+    add("--clip-len", type=int, help="按时间戳排序后的序列采样长度")
     a = ap.parse_args(argv)
 
     cfg_yaml = load_yaml(a.config)
@@ -107,6 +109,8 @@ def load_options(argv=None):
     opts.setdefault("epochs", 20)
     opts.setdefault("steps", 0)
     opts.setdefault("batch_size", 2)
+    opts.setdefault("model_config", "")
+    opts.setdefault("clip_len", 1)
     opts["data_dir"] = str(resolve_path(opts.get("data_dir", ROOT / "manual_calib"), ROOT.parent))
     opts["project"] = str(resolve_path(opts.get("project", ROOT / "runs" / "calib"), ROOT.parent))
     if opts["out"]:
@@ -196,6 +200,20 @@ def main(argv=None) -> None:
 
     K0 = resolve_intrinsics(o)
     cfg = build_model_cfg(o, K0)
+    if o.model_config:
+        model_cfg_path = resolve_path(o.model_config, ROOT)
+        cfg = load_yaml(model_cfg_path)
+        cfg.setdefault("parameters", {}).update({
+            "C": 64, "hidden": 64, "d_k": 32, "mlp_hidden": 64, "d_desc": 32,
+            "img_size": (o.img_h, o.img_w), "bev_size": tuple(o.bev_size),
+            "cam_K": K0.tolist(), "bev_resolution": o.bev_resolution,
+            "fv_max_tokens": o.fv_max_tokens, "bev_max_tokens": 0,
+            "pretrained_semantic": False, "share_backbone": False,
+            "use_3d_matcher": o.use_lidar_gt, "use_imu_prior": True,
+            "perturb_enabled": o.perturb_enabled, "perturb_seed": o.perturb_seed,
+            "perturb_rot_range": o.perturb_rot_range,
+            "perturb_trans_range": o.perturb_trans_range,
+        })
     model = build_rc_autocalib_model(cfg).to(device).train()
     torch.save({"model": model.state_dict(), "cfg": cfg}, init_path)
     log.info(f"saved initial weights: {init_path}")
@@ -218,9 +236,17 @@ def main(argv=None) -> None:
         if o.mode == "smoke":
             epoch_batches = [None]
         else:
-            bs = max(1, o.batch_size)
+            bs = max(1, o.clip_len if o.clip_len > 1 else o.batch_size)
+            if o.clip_len > 1:
+                def stamp(path):
+                    npz = Path(path) / "imu.npz"
+                    if npz.exists():
+                        with np.load(npz) as data:
+                            return float(np.asarray(data["cam_ts"]).reshape(-1)[0])
+                    return 0.0
+                samples = sorted(samples, key=stamp)
             epoch_batches = [samples[i:i + bs] for i in range(0, len(samples), bs)]
-        for batch_dirs in epoch_batches:
+        for batch_index, batch_dirs in enumerate(epoch_batches):
             if max_steps is not None and global_step >= max_steps:
                 stop = True
                 break
@@ -235,7 +261,8 @@ def main(argv=None) -> None:
             out = model(batch["image"], batch["radar"], batch["T_init"],
                         batch.get("lidar"), batch["gt_T"],
                         imu_seq=batch.get("imu_seq"), imu_ts=batch.get("imu_ts"),
-                        cam_ts=batch.get("cam_ts"))
+                        cam_ts=batch.get("cam_ts"),
+                        frame_idx=batch_index * max(1, o.clip_len if o.clip_len > 1 else o.batch_size))
             loss = out["loss"]
             loss.backward()
             optimizer.step()
@@ -247,7 +274,15 @@ def main(argv=None) -> None:
                     ensure_ascii=False))
             log.metric(global_step, epoch=epoch,
                        loss=loss.item(), loss_calib=out["loss_calib"].item(),
-                       loss_matching=out["loss_matching"].item(), dt=time.time() - t0)
+                       loss_matching=out["loss_matching"].item(),
+                       loss_smooth=float(out.get("loss_smooth", loss.new_zeros(())).item()),
+                       loss_init=float(out.get("loss_init", loss.new_zeros(())).item()),
+                       loss_obs=float(out.get("loss_obs", loss.new_zeros(())).item()),
+                       loss_deskew=float(out.get("loss_deskew", loss.new_zeros(())).item()),
+                       can_output=float(out["can_output"].float().mean().item()),
+                       init_status=out.get("init_out", {}).get("init_status", "none"),
+                       refiner_status=out.get("refiner_out", {}).get("refiner_status", "none"),
+                       dt=time.time() - t0)
         log.info(f"epoch {epoch}/{o.epochs} finished (global_step={global_step})")
         if stop:
             log.info(f"reached max_steps={max_steps}, stop training")

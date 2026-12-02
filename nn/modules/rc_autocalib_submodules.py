@@ -640,29 +640,54 @@ class ActionLSTM(nn.Module):
 
 
 class ParamHead(nn.Module):
-    """隐状态 → 本步增量外参：rot(轴角3)*rot_scale、trans(3)，经 rodrigues 拼成 T_inc(4,4)。"""
+    """隐状态 → 本步增量外参，可选 IMU 先验的 add/gate/concat 融合。"""
 
-    def __init__(self, hidden: int = 256, rot_scale: float = 0.1) -> None:
+    def __init__(self, hidden: int = 256, rot_scale: float = 0.1,
+                 imu_prior_dim: int = 6, imu_prior_fuse: str = "gate",
+                 obs_gate: bool = True) -> None:
         super().__init__()
+        if imu_prior_fuse not in ("add", "gate", "concat"):
+            raise ValueError("imu_prior_fuse must be add, gate or concat")
         self.rot = nn.Linear(hidden, 3)
         self.trans = nn.Linear(hidden, 3)
         self.rot_scale = rot_scale
+        self.imu_prior_fuse = imu_prior_fuse
+        self.obs_gate = bool(obs_gate)
+        if imu_prior_fuse == "concat":
+            self.prior_rot = nn.Linear(max(1, int(imu_prior_dim)), 3)
+            self.prior_trans = nn.Linear(max(1, int(imu_prior_dim)), 3)
 
     def forward(self, feat: torch.Tensor, imu_prior: Optional[torch.Tensor] = None,
                 obs_score: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
-        raw_rot = self.rot(feat)
-        raw_trans = self.trans(feat)
+        base_rot = self.rot(feat)
+        base_trans = self.trans(feat)
+        T_inc_raw = to_homogeneous(rodrigues(base_rot * self.rot_scale), base_trans)
+        rot_vec, trans = base_rot, base_trans
         gate = None
+        if imu_prior is not None and self.imu_prior_fuse != "concat":
+            gate = (torch.ones_like(imu_prior) if self.imu_prior_fuse == "add"
+                    else torch.sigmoid(1.0 - imu_prior.abs()))
+        if imu_prior is not None and self.obs_gate and obs_score is not None:
+            score = obs_score.reshape(-1, 1).clamp(0.0, 1.0)
+            if gate is None:
+                gate = torch.ones_like(imu_prior)
+            gate = gate * score
         if imu_prior is not None:
-            gate = torch.sigmoid(1.0 - imu_prior.abs())
-            if obs_score is not None:
-                gate = gate * obs_score.reshape(-1, 1).clamp(0.0, 1.0)
-            raw_rot = raw_rot + gate[:, :3] * imu_prior[:, :3]
-            raw_trans = raw_trans + gate[:, 3:] * imu_prior[:, 3:]
-        rot_vec = raw_rot * self.rot_scale
-        trans = raw_trans
+            if self.imu_prior_fuse == "concat":
+                prior_rot = self.prior_rot(imu_prior)
+                prior_trans = self.prior_trans(imu_prior)
+                if gate is not None:
+                    prior_rot = prior_rot * gate[:, :3]
+                    prior_trans = prior_trans * gate[:, 3:]
+                rot_vec = rot_vec + prior_rot
+                trans = trans + prior_trans
+            else:
+                rot_vec = rot_vec + gate[:, :3] * imu_prior[:, :3]
+                trans = trans + gate[:, 3:] * imu_prior[:, 3:]
+        rot_vec = rot_vec * self.rot_scale
         T_inc = to_homogeneous(rodrigues(rot_vec), trans)
-        result = {"T_inc": T_inc, "rot_vec": rot_vec, "trans": trans}
+        result = {"T_inc": T_inc, "rot_vec": rot_vec, "trans": trans,
+                  "T_inc_raw": T_inc_raw}
         if gate is not None:
             result["gate_value"] = gate
         return result
