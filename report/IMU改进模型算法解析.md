@@ -302,7 +302,7 @@ PY=/home/yflzh/miniconda3/envs/yolo26deep/bin/python
 $PY yololite/main.py \
   --data-dir /media/yflzh/sdb00/Semi-Supervised-Project/yololite/train/xhf003_202611261709_m/rc_autocalib_imu_preprocessed \
   --mode dataset --layout sample_dirs \
-  --steps 2 --epochs 1 --batch-size 2 \
+  --steps 2 --epochs 100 --batch-size 2 \
   --img-h 128 --img-w 224 --fv-max-tokens 64 \
   --no-lidar-gt --no-visualize \
   --model-config cfg/rc_autocalib_train.yaml \
@@ -385,7 +385,31 @@ delta = out["delta_T"]      # T_pred @ inv(T_base)
 
 ---
 
-## 5. 当前边界
+## 5. 初始外参依赖与回退审计
+
+读取 `1795684153800/meta.json` 后可以确认：本批样本的 `T_init` 是 `gt_T` 叠加 `perturbation` 字段给出的旋转/平移扰动，不是独立测得的外参初值；`gt_T` 是 LiDAR→相机静态外参真值，且用于训练损失与可视化指标。因此：
+
+- **训练**：仍依赖 `meta.json` 的 `cam_K` 和 `gt_T`；`T_init` 现在可选，缺失时数据侧返回 `None`，模型用单位阵并记录 `identity_init_fallback`。
+- **前向/部署**：可以只给 `image`、`radar_pc`、`imu_seq`、`imu_ts`、`cam_ts`（`T_init=None`），代码能跑通，但只有在线初始化通过 `T_init_valid` 与可观测性门控后才输出可信 `T_final`；否则应视为回退。
+- **当前数据**：`point_ts_available=false`，时间 offset 退化为固定值，初始化器因激励不足返回 `insufficient_*`，周期校正返回 `lio_failed`，所以“能跑通”不等于“独立标定成功”。
+
+每步 `train.log` 的 `fallback step` JSON 会列出实际回退码。可视化 `metrics.json` 与 `11_runtime_diagnostics.png` 也会保存 before/after 的 `T_source`、`can_output`、初始化/校正状态和回退列表。
+
+可视化命令（sample_dirs + IMU）：
+
+```bash
+cd /media/yflzh/sdb00/Semi-Supervised-Project
+PY=/home/yflzh/miniconda3/envs/yolo26deep/bin/python
+$PY yololite/visualize_calib.py \
+  --data-dir /media/yflzh/sdb00/Semi-Supervised-Project/yololite/train/xhf003_202611261709_m/rc_autocalib_imu_preprocessed \
+  --init yololite/runs/calib/viz_yaml/weights/init.pt \
+  --trained yololite/runs/calib/viz_yaml/weights/last.pt \
+  --out yololite/runs/calib/viz_yaml/vis \
+  --model-config cfg/rc_autocalib_train.yaml \
+  --layout sample_dirs --sample 1795684153800
+```
+
+## 6. 当前边界
 
 - PCD 无逐点时间戳：去畸变走 `frame`/fallback。
 - 无真实 FAST-LIO/LIO-SAM、Ceres/g2o：初始化/校正使用轻量退化实现，未验证精度。

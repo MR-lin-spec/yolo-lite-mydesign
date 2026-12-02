@@ -280,7 +280,8 @@ def build_dataset_batch(cfg: CalibInputConfig, sample_dirs: List[Path]
             pts, extra = arr[:, :3], (arr[:, 3] if arr.shape[1] > 3 else None)
         r = pts if extra is None else np.concatenate([pts, extra[:, None]], -1)
         radars.append(torch.from_numpy(np.asarray(r, dtype=np.float32)))
-        inits.append(torch.from_numpy(np.asarray(meta["T_init"], dtype=np.float32)))
+        if meta.get("T_init") is not None:
+            inits.append(torch.from_numpy(np.asarray(meta["T_init"], dtype=np.float32)))
         gts.append(torch.from_numpy(np.asarray(meta["gt_T"], dtype=np.float32)))
         lp = sd / "lidar.npy"
         if lp.exists() and cfg.use_lidar_gt:
@@ -291,10 +292,12 @@ def build_dataset_batch(cfg: CalibInputConfig, sample_dirs: List[Path]
                 imu_sequences.append(torch.from_numpy(imu_data["imu_seq"].astype(np.float32)))
                 imu_timestamps.append(torch.from_numpy(imu_data["imu_ts"].astype(np.float64)))
                 camera_timestamps.append(torch.from_numpy(imu_data["cam_ts"].astype(np.float64)))
+    if inits and len(inits) != len(sample_dirs):
+        raise ValueError("同一 batch 中不能混合含 T_init 与不含 T_init 的样本")
     batch = {
         "image": torch.stack(images),
         "radar": torch.stack(radars),
-        "T_init": torch.stack(inits),
+        "T_init": torch.stack(inits) if inits else None,
         "gt_T": torch.stack(gts),
         "lidar": torch.stack(lidars) if lidars else None,
     }
@@ -322,45 +325,73 @@ def ensure_minibatch(batch: Dict, min_bs: int = 2) -> Dict:
 # ----------------------------------------------------------------------------
 def prepare_viz_data(data_dir: Path, cfg_model: dict, disp_hw: Tuple[int, int] = (1080, 1920),
                      display_points: int = 0, model_points: int = 4096,
-                     seed: int = 0) -> dict:
-    """准备可视化所需数据：全分辨率显示图/内参 + 全部点云 + 小图模型输入。"""
+                     seed: int = 0, layout: str = "auto",
+                     sample_name: Optional[str] = None) -> dict:
+    """准备可视化数据，兼容 flat 单帧与 sample_dirs 预处理样本。
+
+    sample_dirs 模式会读取所选样本的 meta.json / image.* / radar.npy / imu.npz，
+    因此可视化与训练使用同一帧、同一相机内参和同一 IMU 窗口。
+    """
     data_dir = Path(data_dir)
     mc = read_model_calib(data_dir)
+    meta = None
+    source_dir = data_dir
     if mc is not None:
         src_K = np.asarray(mc["cam_K"], dtype=np.float64)
         T0 = np.asarray(mc["T_init"], dtype=np.float64)
         Tgt = np.asarray(mc["gt_T"], dtype=np.float64)
         src_hw = (int(mc.get("image_h", 1080)), int(mc.get("image_w", 1920)))
     else:
-        src_K = read_cam_K(data_dir)
-        T0 = read_lidar_to_cam(data_dir)
-        Tgt = T0.copy()
-        src_hw = (1080, 1920)
+        samples = discover_samples(data_dir, layout)
+        if sample_name:
+            matches = [p for p in samples
+                       if p.name == sample_name or p.parent.name == sample_name]
+            if not matches:
+                raise FileNotFoundError(f"未找到样本: {sample_name}")
+            samples = matches
+        source_dir = samples[0]
+        if len(samples) > 1:
+            print(f"[信息] 可视化使用样本 {source_dir}（共 {len(samples)} 个；"
+                  f"可用 --sample 指定）")
+        meta = read_sample_meta(source_dir)
+        src_K = np.asarray(meta["cam_K"], dtype=np.float64)
+        T0 = np.asarray(meta.get("T_init", np.eye(4)), dtype=np.float64)
+        Tgt = np.asarray(meta.get("gt_T", T0), dtype=np.float64)
+        src_hw = (int(meta.get("image_h", 1080)), int(meta.get("image_w", 1920)))
 
-    img = cv2.imread(str(data_dir / "0.png"), cv2.IMREAD_COLOR)
+    img_path = source_dir / "0.png"
+    if not img_path.exists():
+        candidates = sorted(source_dir.glob("image.*"))
+        if not candidates:
+            raise FileNotFoundError(f"无法读取图像: {source_dir}")
+        img_path = candidates[0]
+    img = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
     if img is None:
-        raise FileNotFoundError(f"无法读取图像: {data_dir / '0.png'}")
+        raise FileNotFoundError(f"无法读取图像: {img_path}")
     if img.shape[0] > src_hw[0]:
         img = img[:src_hw[0]]
-    Hm, Wm = [int(v) for v in cfg_model["img_size"]]
+    params = cfg_model.get("parameters", {}) or {}
+    img_size = params.get("img_size", cfg_model.get("img_size"))
+    if img_size is None:
+        raise KeyError("可视化配置缺少 img_size（可在 parameters.img_size 中指定）")
+    Hm, Wm = [int(v) for v in img_size]
     img_model = cv2.resize(img, (Wm, Hm), interpolation=cv2.INTER_AREA)
-    K_model = (np.asarray(cfg_model["cam_K"], dtype=np.float64)
-               if cfg_model.get("cam_K") is not None else
+    cfg_K = params.get("cam_K", cfg_model.get("cam_K"))
+    K_model = (np.asarray(cfg_K, dtype=np.float64)
+               if cfg_K is not None else
                scale_intrinsics_np(src_K, src_hw, (Hm, Wm)))
     Hd, Wd = disp_hw
     img_disp = cv2.resize(img, (Wd, Hd), interpolation=cv2.INTER_AREA)
     K_disp = scale_intrinsics_np(src_K, src_hw, (Hd, Wd))
 
-    # 可视化必须独立于 npy 是否被训练抽稀：
-    #   * 显示点云优先取 PCD 全量（带 ring），保证密集彩色
-    #   * 模型输入仍取 radar.npy（训练实际使用的数据）
-    pcd = data_dir / "0.pcd"
+    # 显示点云优先取 PCD 全量（带 ring）；sample_dirs 没有 PCD 时用 radar.npy。
+    pcd = source_dir / "0.pcd"
     pts_pcd = ring_pcd = None
     if pcd.exists():
         xyz_pcd, inten_pcd, ring_pcd = read_pcd(pcd, max_points=0, with_ring=True)
         pts_pcd = (xyz_pcd if inten_pcd is None
                    else np.concatenate([xyz_pcd, inten_pcd[:, None]], 1)).astype(np.float32)
-    radar_path = data_dir / "radar.npy"
+    radar_path = source_dir / "radar.npy"
     pts_npy = (np.asarray(np.load(radar_path), dtype=np.float32)
                if radar_path.exists() else None)
 
@@ -380,13 +411,24 @@ def prepare_viz_data(data_dir: Path, cfg_model: dict, disp_hw: Tuple[int, int] =
         pts_model = model_all[idx]
     else:
         pts_model = model_all
+
+    imu = {}
+    imu_path = source_dir / "imu.npz"
+    if imu_path.exists():
+        with np.load(imu_path) as arr:
+            for key in ("imu_seq", "imu_ts", "cam_ts"):
+                if key in arr:
+                    imu[key] = torch.from_numpy(np.asarray(arr[key]).copy())
+
     print(f"[信息] 可视化点云 {pts_disp.shape[0]} 点（来自 {'PCD' if pts_pcd is not None else 'npy'}），"
-          f"模型输入 {pts_model.shape[0]} 点（来自 {'npy' if pts_npy is not None else 'PCD'}）")
+          f"模型输入 {pts_model.shape[0]} 点（来自 {'npy' if pts_npy is not None else 'PCD'}），"
+          f"IMU {'已载入' if imu else '缺失'}")
     return {
         "img_model": img_model, "K_model": K_model, "pts_model": pts_model,
         "img_disp": img_disp, "K_disp": K_disp, "pts_disp": pts_disp,
         "ring_disp": ring_disp, "hw_disp": (Hd, Wd),
-        "T0": T0, "Tgt": Tgt,
+        "T0": T0, "Tgt": Tgt, "imu": imu,
+        "sample_dir": str(source_dir), "T0_available": meta is not None and "T_init" in meta,
     }
 
 

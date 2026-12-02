@@ -1,4 +1,7 @@
-# Training profile: preprocess + observability, no online init / global refine.
+# Training profile for RC-AutoCalib.
+# 直接用 --model-config cfg/rc_autocalib_train.yaml 即可生效；
+# CLI 显式参数（如 --steps、--img-h）优先于本文件。
+
 model:
   profile: tracking_only
   init_mode: factory
@@ -7,6 +10,22 @@ model:
   enable_initializer: false
   enable_global_refiner: false
   enable_observability: true
+
+# 训练编排参数（main.py 读取）；等价于原来 experiment YAML 的 train/data 段。
+train:
+  mode: dataset
+  epochs: 100
+  steps: 2
+  batch_size: 2
+  img_h: 128
+  img_w: 224
+  fv_max_tokens: 64
+  visualize: true
+  clip_len: 1
+
+data:
+  layout: sample_dirs
+  use_lidar_gt: false
 
 loss:
   enabled: true
@@ -18,3 +37,16 @@ loss:
     lambda_obs: 0.05
     lambda_deskew: 0.1
     smooth_use_adaptive_weight: true
+
+# 模型结构/超参：未写的键由 cfg/rc_autocalib.yaml 默认值补齐。
+parameters:
+  C: 64
+  hidden: 64
+  d_k: 32
+  mlp_hidden: 64
+  d_desc: 32
+  bev_max_tokens: 0
+  pretrained_semantic: false
+  share_backbone: false
+  use_imu_prior: true
+  imu_prior_fuse: gate

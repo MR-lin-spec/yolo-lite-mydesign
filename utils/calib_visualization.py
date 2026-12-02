@@ -17,11 +17,35 @@ import torch
 from .calib_metrics import compute_calib_metrics, project, to_camera, trans_err, rot_err_deg
 
 
-def predict_calib(model, image_t, radar_t, T0_t, device):
+def predict_calib(model, image_t, radar_t, T0_t, device, imu: dict = None):
+    kwargs = {}
+    if imu:
+        seq = imu.get("imu_seq")
+        stamps = imu.get("imu_ts")
+        cam = imu.get("cam_ts")
+        if isinstance(seq, torch.Tensor):
+            kwargs["imu_seq"] = (seq.unsqueeze(0) if seq.ndim == 2 else seq).to(device)
+        if isinstance(stamps, torch.Tensor):
+            kwargs["imu_ts"] = (stamps.unsqueeze(0) if stamps.ndim == 1 else stamps).to(device)
+        if isinstance(cam, torch.Tensor):
+            kwargs["cam_ts"] = (cam.unsqueeze(0) if cam.ndim == 1 else cam).to(device)
     with torch.no_grad():
-        out = model(image_t.to(device), radar_t.to(device), T0_t.to(device))
-    return {"T_final": out["T_final"][0].cpu().numpy(),
-            "T_steps": out["T_steps"][0].cpu().numpy()}
+        out = model(image_t.to(device), radar_t.to(device), T0_t.to(device), **kwargs)
+    gate_ok = out.get("T_final") is not None
+    T_used = out["T_final"] if gate_ok else out["T_pred"]
+    init_out = out.get("init_out") or {}
+    refiner_out = out.get("refiner_out") or {}
+    return {
+        "T_final": T_used[0].cpu().numpy(),
+        "T_steps": out["T_steps"][0].cpu().numpy(),
+        "output_gate_ok": bool(gate_ok),
+        "T_source": "T_final" if gate_ok else "T_pred_fallback",
+        "can_output": out["can_output"][0].cpu().item(),
+        "init_status": init_out.get("init_status", "none"),
+        "refiner_status": refiner_out.get("refiner_status", "none"),
+        "init_source": out.get("init_source", "unknown"),
+        "fallbacks": out.get("fallbacks", []),
+    }
 
 
 def draw_ring_projection(img_bgr, K, pts_cam, ring, hw, out_path, title):
@@ -188,6 +212,40 @@ def draw_table(rows, out_path):
     fig.tight_layout(); fig.savefig(out_path, dpi=130); plt.close(fig)
 
 
+def draw_runtime_panel(before: dict, after: dict, data: dict, out_path: Path) -> None:
+    lines = [
+        f"sample: {data.get('sample_dir', 'flat')}",
+        f"T_init in data: {data.get('T0_available', True)}",
+        f"IMU loaded: {bool(data.get('imu'))}",
+        "",
+        f"before: gate={before['output_gate_ok']}, source={before['T_source']}, "
+        f"can_output={before['can_output']}",
+        f"before: init={before['init_status']}, init_source={before['init_source']}, "
+        f"refiner={before['refiner_status']}",
+        f"after:  gate={after['output_gate_ok']}, source={after['T_source']}, "
+        f"can_output={after['can_output']}",
+        f"after:  init={after['init_status']}, init_source={after['init_source']}, "
+        f"refiner={after['refiner_status']}",
+        "",
+        "fallbacks (before):",
+    ]
+    fb_before = [f"  - {f.get('code')}: {f.get('status', f.get('reason', ''))}"
+                 for f in before.get("fallbacks", [])]
+    lines.extend(fb_before if fb_before else ["  - none"])
+    lines.append("fallbacks (after):")
+    fb_after = [f"  - {f.get('code')}: {f.get('status', f.get('reason', ''))}"
+                for f in after.get("fallbacks", [])]
+    lines.extend(fb_after if fb_after else ["  - none"])
+    fig, ax = plt.subplots(figsize=(13, 6))
+    ax.axis("off")
+    ax.text(0.01, 0.98, "\n".join(lines), va="top", ha="left", fontsize=10,
+            family="monospace")
+    ax.set_title("Runtime gate / fallback diagnostics", fontsize=14)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+
+
 def run_visualization(model_before, model_after, data: dict, out_dir: Path,
                       device: str = "cpu") -> dict:
     """统一串联入口：推理 → 指标 → 图像 → metrics.json。"""
@@ -198,13 +256,25 @@ def run_visualization(model_before, model_after, data: dict, out_dir: Path,
     radar_t = torch.from_numpy(data["pts_model"].astype(np.float32))[None]
     T0_t = torch.from_numpy(data["T0"].astype(np.float32))[None]
 
-    before = predict_calib(model_before, image_t, radar_t, T0_t, device)
-    after = predict_calib(model_after, image_t, radar_t, T0_t, device)
+    imu = data.get("imu") or {}
+    before = predict_calib(model_before, image_t, radar_t, T0_t, device, imu)
+    after = predict_calib(model_after, image_t, radar_t, T0_t, device, imu)
     Tb, Ta, Tgt = before["T_final"], after["T_final"], data["Tgt"]
     pts, K, hw = data["pts_disp"], data["K_disp"], data["hw_disp"]
     metrics = compute_calib_metrics(Tb, Ta, Tgt, pts, K, hw)
     metrics["display_points"] = int(pts.shape[0])
     metrics["model_points"] = int(data["pts_model"].shape[0])
+    metrics["sample_dir"] = data.get("sample_dir", "flat")
+    metrics["T_init_in_data"] = bool(data.get("T0_available", True))
+    metrics["imu_loaded"] = bool(imu)
+    for tag, pred in (("before", before), ("after", after)):
+        metrics[f"{tag}_output_gate_ok"] = pred["output_gate_ok"]
+        metrics[f"{tag}_T_source"] = pred["T_source"]
+        metrics[f"{tag}_can_output"] = pred["can_output"]
+        metrics[f"{tag}_init_status"] = pred["init_status"]
+        metrics[f"{tag}_refiner_status"] = pred["refiner_status"]
+        metrics[f"{tag}_init_source"] = pred["init_source"]
+        metrics[f"{tag}_fallbacks"] = pred["fallbacks"]
 
     for name, mat in [("T_before", Tb), ("T_after", Ta), ("T_gt", Tgt),
                       ("T_init", data["T0"]), ("delta_T", np.linalg.inv(Tb) @ Ta)]:
@@ -245,4 +315,5 @@ def run_visualization(model_before, model_after, data: dict, out_dir: Path,
          f"{metrics.get('proj_improvement_pct', float('nan')):.1f}%"],
     ]
     draw_table(rows, out_dir / "10_metric_table.png")
+    draw_runtime_panel(before, after, data, out_dir / "11_runtime_diagnostics.png")
     return metrics

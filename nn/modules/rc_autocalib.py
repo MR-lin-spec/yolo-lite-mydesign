@@ -588,7 +588,7 @@ class RCAutoCalib(nn.Module):
         }
 
     def forward(self, image: torch.Tensor, radar_pc: torch.Tensor,
-                T_init: torch.Tensor, lidar_pc: Optional[torch.Tensor] = None,
+                T_init: Optional[torch.Tensor], lidar_pc: Optional[torch.Tensor] = None,
                 gt_T: Optional[torch.Tensor] = None,
                 imu_seq: Optional[torch.Tensor] = None,
                 imu_ts: Optional[torch.Tensor] = None,
@@ -608,7 +608,20 @@ class RCAutoCalib(nn.Module):
                 self.window_buffer.clear()
             if self.state_manager is not None:
                 self.state_manager(mode="auto", reset=True)
-        T, hidden = T_init, None
+        fallbacks: List[Dict[str, Any]] = []
+
+        def mark_fallback(code: str, **detail: Any) -> None:
+            fallbacks.append({"code": code, **detail})
+
+        if T_init is None:
+            T_init_used = torch.eye(4, dtype=radar_pc.dtype, device=radar_pc.device)
+            T_init_used = T_init_used.expand(image.shape[0], 4, 4).contiguous()
+            mark_fallback("identity_init_fallback",
+                          reason="T_init not provided; using identity until initializer succeeds")
+        else:
+            T_init_used = T_init
+        T, hidden = T_init_used, None
+        init_accepted: Optional[torch.Tensor] = None
         steps, match_outs, perturb_logs = [], [], []
         sync_out = imu_out = deskew_out = obs_out = init_out = state_out = refiner_out = None
         imu_prior = None
@@ -620,6 +633,13 @@ class RCAutoCalib(nn.Module):
                     cam_ts=cam_ts, imu_ts=imu_ts, lidar_ts=lidar_ts,
                     imu_seq=imu_seq, rot_seq_cam=rot_seq_cam,
                     rot_seq_lidar=rot_seq_lidar)
+                if (rot_seq_cam is None and
+                        getattr(self.time_sync_aligner, "estimate_offset", False)):
+                    mark_fallback("time_sync_fixed_offset",
+                                  reason="no rot_seq_cam; clock_offset_init used")
+                if sync_out is not None and not bool(sync_out["sync_valid"].all()):
+                    mark_fallback("time_sync_invalid",
+                                  reason="timestamp order/coverage/rot_corr gate failed")
             if self.imu_preintegrator is not None:
                 aligned_cam_ts = (sync_out["cam_ts_aligned"] if sync_out is not None
                                   else cam_ts)
@@ -629,6 +649,9 @@ class RCAutoCalib(nn.Module):
                 t_start = (aligned_cam_ts[:, -2] if aligned_cam_ts.shape[-1] > 1 else
                            t_end - self.imu_preintegrator.max_preint_sec)
                 imu_out = self.imu_preintegrator(imu_seq, imu_ts, t_start, t_end)
+                if not bool(imu_out["valid"].all()):
+                    mark_fallback("imu_preintegration_invalid",
+                                  reason="IMU window not fully covered or too long")
                 if self.use_imu_prior:
                     delta_time = (t_end - t_start).to(dtype=imu_seq.dtype).unsqueeze(-1)
                     rotation_prior = imu_seq[:, :, :3].mean(1) * delta_time
@@ -636,7 +659,10 @@ class RCAutoCalib(nn.Module):
                     valid_prior = imu_out["valid"]
                     if sync_out is not None:
                         valid_prior = valid_prior & sync_out["sync_valid"]
-                    imu_prior = (imu_prior * valid_prior.unsqueeze(-1)).to(T_init.dtype)
+                    if not bool(valid_prior.all()):
+                        mark_fallback("imu_prior_zeroed",
+                                      reason="preintegration or sync invalid; prior masked to zero")
+                    imu_prior = (imu_prior * valid_prior.unsqueeze(-1)).to(T.dtype)
         if self.motion_compensator is not None:
             deskew_out = self.motion_compensator(
                 radar_pc, point_ts=point_ts, ring=ring,
@@ -645,6 +671,11 @@ class RCAutoCalib(nn.Module):
                 t_ref=cam_ts[:, -1] if cam_ts is not None else None,
                 T_imu_radar=self.T_imu_radar)
             radar_pc = deskew_out["radar_pc_deskewed"]
+            if point_ts is None or bool(deskew_out.get("used_fallback",
+                                                       torch.zeros(image.shape[0], dtype=torch.bool,
+                                                                   device=T.device)).any()):
+                mark_fallback("deskew_frame_fallback",
+                              reason="point_ts missing or frame fallback applied")
         if self.window_buffer is not None:
             self.window_buffer.push({
                 "image": image.detach(), "radar_pc": radar_pc.detach(),
@@ -687,9 +718,17 @@ class RCAutoCalib(nn.Module):
                 T_cam_imu_factory=self.T_cam_imu_factory,
                 T_radar_imu_factory=self.T_radar_imu_factory,
                 T_imu_radar=self.T_imu_radar, matches=init_matches, cam_K=self.cam_K)
+            status = str(init_out.get("init_status", "unknown"))
             if bool(init_out["T_init_valid"].all()):
                 T = init_out["T_init"].to(T.dtype)
-        T_base = init_out["T_init"].to(T.dtype) if init_out is not None else T_init
+                init_accepted = T
+            else:
+                mark_fallback("initializer_rejected",
+                              status=status,
+                              reason="T_init_valid=False; keeping previous/identity extrinsic")
+        init_source = ("initializer" if init_accepted is not None else
+                       "provided_T_init" if T_init is not None else "identity_fallback")
+        T_base = init_accepted if init_accepted is not None else T_init_used
 
         for _ in range(self.N):
             layer_outputs = {}
@@ -760,10 +799,14 @@ class RCAutoCalib(nn.Module):
                 obs_out=obs_out, matches=refine_matches,
                 cam_K=self.cam_K, backend_out=backend_out)
             T = refiner_out["T_refined"]
+            refiner_status = str(refiner_out.get("refiner_status", "unknown"))
+            if refiner_status != "success":
+                mark_fallback("refiner_fallback", status=refiner_status,
+                              reason="no backend/match accepted; T_pred unchanged")
 
         if self.state_manager is not None:
             state_out = self.state_manager(
-                mode=mode, T_init_new=init_out["T_init"] if init_out is not None else None,
+                mode=mode, T_init_new=init_accepted,
                 T_pred_prev=T, dT_imu=(imu_out or {}).get("dR", None),
                 obs_out=obs_out, frame_idx=frame_idx, reset=False)
             if imu_seq is None and state_out is not None:
@@ -778,7 +821,15 @@ class RCAutoCalib(nn.Module):
         if state_out is not None:
             can_output = can_output & state_out["should_output"].to(torch.bool)
         delta_T = T @ torch.linalg.inv(T_base)
-        T_final = T if (not self.strict_output or bool(can_output.all())) else None
+        output_allowed = bool(can_output.all())
+        T_final = T if (not self.strict_output or output_allowed) else None
+        if not output_allowed:
+            mark_fallback("output_gated",
+                          can_output=can_output.detach().cpu().tolist(),
+                          reason="observability/state gate rejected T_final")
+            if not self.strict_output:
+                mark_fallback("strict_output_disabled",
+                              reason="returning T_pred despite can_output=False")
         result: Dict[str, Any] = {
             "T_final": T_final, "T_pred": T, "T_steps": T_steps,
             "delta_T": delta_T, "can_output": can_output,
@@ -786,6 +837,7 @@ class RCAutoCalib(nn.Module):
                      torch.full((T.shape[0],), TemporalStateManager.TRACKING,
                                 dtype=torch.long, device=T.device),
             "match_outs": match_outs, "perturb_logs": perturb_logs,
+            "fallbacks": fallbacks, "init_source": init_source,
         }
         for key, value in (("sync_out", sync_out), ("imu_out", imu_out),
                            ("deskew_out", deskew_out), ("obs_out", obs_out),

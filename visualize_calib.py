@@ -39,22 +39,40 @@ def main():
     ap.add_argument("--model-points", type=int, default=4096)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
+    ap.add_argument("--layout", default="auto", choices=("auto", "flat", "sample_dirs"))
+    ap.add_argument("--sample", default=None,
+                    help="sample_dirs 中选择具体样本目录名；默认取第一个")
+    ap.add_argument("--model-config", default=None,
+                    help="可选：用指定 profile YAML 覆盖权重中的模型配置")
     a = ap.parse_args()
 
     device = ("cuda" if torch.cuda.is_available() else "cpu") if a.device == "auto" else a.device
     st_trained = load_state(a.trained)
     st_init = load_state(a.init)
     cfg = dict(st_trained.get("cfg") or st_init.get("cfg") or {})
+    if a.model_config:
+        from yololite.utils.calib_config import load_yaml, resolve_path
+        file_cfg = load_yaml(resolve_path(a.model_config, root))
+        for key, value in file_cfg.items():
+            if isinstance(value, dict) and isinstance(cfg.get(key), dict):
+                cfg[key] = {**cfg[key], **value}
+            else:
+                cfg[key] = value
     if not cfg:
         cfg = dict(C=64, hidden=64, d_k=32, mlp_hidden=64, d_desc=32, r=4,
                    img_size=(256, 456), bev_size=(200, 200), cam_K=None,
                    bev_resolution=0.8, fv_max_tokens=512,
                    pretrained_semantic=False, use_3d_matcher=False, N=3)
-    cfg["pretrained_semantic"] = False
-    cfg["use_3d_matcher"] = False
+    if cfg.get("parameters"):
+        cfg["parameters"]["pretrained_semantic"] = False
+        cfg["parameters"]["use_3d_matcher"] = False
+    else:
+        cfg["pretrained_semantic"] = False
+        cfg["use_3d_matcher"] = False
 
     data = prepare_viz_data(Path(a.data_dir), cfg, (a.disp_h, a.disp_w),
-                            a.display_points, a.model_points, a.seed)
+                            a.display_points, a.model_points, a.seed,
+                            layout=a.layout, sample_name=a.sample)
     if cfg.get("cam_K") is None:
         cfg["cam_K"] = data["K_model"].tolist()
 

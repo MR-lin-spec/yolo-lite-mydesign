@@ -93,8 +93,19 @@ def load_options(argv=None):
     add("--model-config", help="RC-AutoCalib 分层结构/超参 YAML")
     add("--clip-len", type=int, help="按时间戳排序后的序列采样长度")
     a = ap.parse_args(argv)
+    cli_keys = {k for k, v in vars(a).items()
+                if v is not argparse.SUPPRESS and k != "config"}
 
     cfg_yaml = load_yaml(a.config)
+    model_cfg_path = None
+    if "model_config" in cli_keys:
+        model_cfg_path = resolve_path(a.model_config, ROOT)
+        model_cfg_yaml = load_yaml(model_cfg_path)
+        cfg_yaml = dict(cfg_yaml)
+        for section in ("train", "data", "perturb"):
+            if section in model_cfg_yaml:
+                cfg_yaml[section] = {**(cfg_yaml.get(section) or {}),
+                                     **(model_cfg_yaml[section] or {})}
     merged = merge_sections(cfg_yaml, "train", "data")
     # 与 convert_manual_calib.py 共用 perturb 段（训练期第二层扰动）
     p_sec = cfg_yaml.get("perturb", {}) or {}
@@ -111,6 +122,9 @@ def load_options(argv=None):
     opts.setdefault("batch_size", 2)
     opts.setdefault("model_config", "")
     opts.setdefault("clip_len", 1)
+    if model_cfg_path is not None:
+        opts["model_config"] = str(model_cfg_path)
+    opts["_cli_keys"] = sorted(cli_keys)
     opts["data_dir"] = str(resolve_path(opts.get("data_dir", ROOT / "manual_calib"), ROOT.parent))
     opts["project"] = str(resolve_path(opts.get("project", ROOT / "runs" / "calib"), ROOT.parent))
     if opts["out"]:
@@ -187,6 +201,7 @@ def main(argv=None) -> None:
 
     log = CalibLogger(run_dir)
     log.info(f"config: {DEFAULT_CFG} (CLI overrides applied)")
+    log.info(f"model config: {o.model_config or 'built-in runtime dict'}")
     log.info(f"run dir: {run_dir}")
     log.info(f"mode={o.mode} layout={o.layout} data_dir={o.data_dir} "
              f"device={device} epochs={o.epochs} batch_size={o.batch_size} "
@@ -201,19 +216,38 @@ def main(argv=None) -> None:
     K0 = resolve_intrinsics(o)
     cfg = build_model_cfg(o, K0)
     if o.model_config:
-        model_cfg_path = resolve_path(o.model_config, ROOT)
-        cfg = load_yaml(model_cfg_path)
-        cfg.setdefault("parameters", {}).update({
-            "C": 64, "hidden": 64, "d_k": 32, "mlp_hidden": 64, "d_desc": 32,
-            "img_size": (o.img_h, o.img_w), "bev_size": tuple(o.bev_size),
-            "cam_K": K0.tolist(), "bev_resolution": o.bev_resolution,
-            "fv_max_tokens": o.fv_max_tokens, "bev_max_tokens": 0,
-            "pretrained_semantic": False, "share_backbone": False,
-            "use_3d_matcher": o.use_lidar_gt, "use_imu_prior": True,
-            "perturb_enabled": o.perturb_enabled, "perturb_seed": o.perturb_seed,
-            "perturb_rot_range": o.perturb_rot_range,
-            "perturb_trans_range": o.perturb_trans_range,
-        })
+        cfg = load_yaml(resolve_path(o.model_config, ROOT))
+        yaml_params = cfg.setdefault("parameters", {})
+        cli_keys = set(getattr(o, "_cli_keys", []))
+        runtime_params = {
+            "img_size": [int(o.img_h), int(o.img_w)],
+            "bev_size": [int(v) for v in o.bev_size],
+            "cam_K": K0.tolist(),
+            "bev_resolution": o.bev_resolution,
+            "fv_max_tokens": int(o.fv_max_tokens),
+            "use_3d_matcher": bool(o.use_lidar_gt),
+            "perturb_enabled": bool(o.perturb_enabled),
+            "perturb_seed": int(o.perturb_seed),
+            "perturb_rot_range": float(o.perturb_rot_range),
+            "perturb_trans_range": float(o.perturb_trans_range),
+        }
+        param_cli_sources = {
+            "img_size": {"img_h", "img_w"},
+            "bev_size": {"bev_size"},
+            "bev_resolution": {"bev_resolution"},
+            "fv_max_tokens": {"fv_max_tokens"},
+            "use_3d_matcher": {"use_lidar_gt"},
+            "perturb_enabled": {"perturb_enabled"},
+            "perturb_seed": {"perturb_seed"},
+            "perturb_rot_range": {"perturb_rot_range"},
+            "perturb_trans_range": {"perturb_trans_range"},
+        }
+        for key, value in runtime_params.items():
+            forced_by_cli = bool(param_cli_sources.get(key, set()) & cli_keys)
+            if key == "cam_K" and "cam_K" in yaml_params:
+                continue
+            if forced_by_cli or key not in yaml_params:
+                yaml_params[key] = value
     model = build_rc_autocalib_model(cfg).to(device).train()
     torch.save({"model": model.state_dict(), "cfg": cfg}, init_path)
     log.info(f"saved initial weights: {init_path}")
@@ -272,6 +306,12 @@ def main(argv=None) -> None:
                 log.info("perturb step " + json.dumps(
                     {"global_step": global_step, "epoch": epoch, "details": logs},
                     ensure_ascii=False))
+            log.info("fallback step " + json.dumps(
+                {"global_step": global_step, "epoch": epoch,
+                 "init_source": out.get("init_source", "unknown"),
+                 "T_final_none": out.get("T_final") is None,
+                 "fallbacks": out.get("fallbacks", [])},
+                ensure_ascii=False))
             log.metric(global_step, epoch=epoch,
                        loss=loss.item(), loss_calib=out["loss_calib"].item(),
                        loss_matching=out["loss_matching"].item(),
@@ -293,26 +333,28 @@ def main(argv=None) -> None:
     log.info(f"saved trained weights: {last_path}")
 
     if o.visualize:
-        try:
-            state_init = load_state(init_path)
-            model_before = build_rc_autocalib_model(cfg).to(device).eval()
-            model_before.load_state_dict(state_init["model"], strict=True)
-            model_after = build_rc_autocalib_model(cfg).to(device).eval()
-            model_after.load_state_dict(load_state(last_path)["model"], strict=True)
-            data = prepare_viz_data(
-                Path(o.data_dir), cfg, disp_hw=(o.disp_h, o.disp_w),
-                display_points=o.display_points, model_points=o.model_points, seed=o.seed,
-            )
-            metrics = run_visualization(model_before, model_after, data,
-                                        run_dir / "vis", device)
-            write_summary(metrics, run_dir)
-            log.info(f"visualization: {run_dir / 'vis'}")
-            log.info(f"rot err(before/after)={metrics['rot_before_vs_gt_deg']:.3f}/"
-                     f"{metrics['rot_after_vs_gt_deg']:.3f} deg, "
-                     f"trans err={metrics['trans_before_vs_gt_m']:.3f}/"
-                     f"{metrics['trans_after_vs_gt_m']:.3f} m")
-        except Exception as e:
-            log.warning(f"自动可视化跳过: {e}")
+        state_init = load_state(init_path)
+        model_before = build_rc_autocalib_model(cfg).to(device).eval()
+        model_before.load_state_dict(state_init["model"], strict=True)
+        model_after = build_rc_autocalib_model(cfg).to(device).eval()
+        model_after.load_state_dict(load_state(last_path)["model"], strict=True)
+        data = prepare_viz_data(
+            Path(o.data_dir), cfg, disp_hw=(o.disp_h, o.disp_w),
+            display_points=o.display_points, model_points=o.model_points, seed=o.seed,
+            layout=o.layout,
+        )
+        metrics = run_visualization(model_before, model_after, data,
+                                    run_dir / "vis", device)
+        write_summary(metrics, run_dir)
+        log.info(f"visualization: {run_dir / 'vis'}")
+        log.info(f"rot err(before/after)={metrics['rot_before_vs_gt_deg']:.3f}/"
+                 f"{metrics['rot_after_vs_gt_deg']:.3f} deg, "
+                 f"trans err={metrics['trans_before_vs_gt_m']:.3f}/"
+                 f"{metrics['trans_after_vs_gt_m']:.3f} m")
+        log.info(f"visualization fallback: before={metrics['before_T_source']}, "
+                 f"after={metrics['after_T_source']}, "
+                 f"before_fallbacks={metrics['before_fallbacks']}, "
+                 f"after_fallbacks={metrics['after_fallbacks']}")
 
     log.info("done.")
     log.close()
