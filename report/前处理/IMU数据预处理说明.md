@@ -95,7 +95,7 @@ python main.py \
   --steps 2 --clip-len 5 --img-h 128 --img-w 224 --fv-max-tokens 64
 ```
 
-`--model-config` 选择 `cfg/rc_autocalib_train.yaml`（预积分+观测评估+新增损失）或 `cfg/rc_autocalib_deploy.yaml`（在线初始化+状态机+周期校正）；`--clip-len` 按时间排序分组，但滑窗仍按每次 forward 累积一帧。训练日志新增 `loss_smooth/loss_init/loss_obs/loss_deskew`、`can_output`、`init_status` 与 `refiner_status`。
+`--model-config` 选择 `cfg/rc_autocalib_train.yaml`（预积分+观测评估+新增损失）或 `cfg/rc_autocalib_deploy.yaml`（在线初始化+状态机+周期校正）；`--clip-len` 按时间排序分组，但滑窗仍按每次 forward 累积一帧。`train.steps` 是全局上限，`0` 才按 `epochs` 跑满，训练 profile 默认已改为 `0`。训练日志新增 `loss_smooth/loss_init/loss_obs/loss_deskew`、`can_output`、`init_status`、`refiner_status`，以及 `fallback step` 中的 `imu_used`/`imu_prior_active` 和门控失败原因。
 
 当前训练目标仍依赖静态 `gt_T`（`meta.json` 中 `gt_T` 是 LiDAR→相机真值，`T_init` 是它叠加可复现小扰动后的值，见样例 `1795684153800/meta.json` 的 `perturbation` 字段）。因此这批样本训练的是“标签附近的修正”，**不是未知外参的独立估计**。数据加载器与模型现已允许 `T_init` 缺失：缺 `meta.json::T_init` 时数据侧返回 `None`，模型以单位阵启动并记录 `identity_init_fallback`；但 `gt_T` 仍用于训练损失，`cam_K` 仍从 `meta.json` 读取。纯部署可绕过数据集直接调用 `model(image, radar, None, imu_seq=..., imu_ts=..., cam_ts=...)`。
 

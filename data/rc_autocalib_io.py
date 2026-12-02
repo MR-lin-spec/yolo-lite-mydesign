@@ -326,7 +326,8 @@ def ensure_minibatch(batch: Dict, min_bs: int = 2) -> Dict:
 def prepare_viz_data(data_dir: Path, cfg_model: dict, disp_hw: Tuple[int, int] = (1080, 1920),
                      display_points: int = 0, model_points: int = 4096,
                      seed: int = 0, layout: str = "auto",
-                     sample_name: Optional[str] = None) -> dict:
+                     sample_name: Optional[str] = None,
+                     pcd_dir: Optional[Path] = None) -> dict:
     """准备可视化数据，兼容 flat 单帧与 sample_dirs 预处理样本。
 
     sample_dirs 模式会读取所选样本的 meta.json / image.* / radar.npy / imu.npz，
@@ -384,10 +385,23 @@ def prepare_viz_data(data_dir: Path, cfg_model: dict, disp_hw: Tuple[int, int] =
     img_disp = cv2.resize(img, (Wd, Hd), interpolation=cv2.INTER_AREA)
     K_disp = scale_intrinsics_np(src_K, src_hw, (Hd, Wd))
 
-    # 显示点云优先取 PCD 全量（带 ring）；sample_dirs 没有 PCD 时用 radar.npy。
+    # 显示点云优先取原始 PCD 全量（带 ring）；模型输入仍取 radar.npy。
+    # sample_dirs 的 meta.json 记录 source_pc_file，据此回到采集序列取密集点。
     pcd = source_dir / "0.pcd"
+    if meta is not None and meta.get("source_pc_file"):
+        pcd_name = str(meta["source_pc_file"])
+        sensor = str(meta.get("pointcloud_sensor") or "lidar_fairy_top")
+        seq_root = source_dir.parent.parent
+        candidates = []
+        if pcd_dir is not None:
+            candidates.append(Path(pcd_dir) / pcd_name)
+        candidates.extend([
+            seq_root / "output" / "lidar" / sensor / pcd_name,
+            source_dir.parent / "output" / "lidar" / sensor / pcd_name,
+        ])
+        pcd = next((p for p in candidates if p.exists()), None)
     pts_pcd = ring_pcd = None
-    if pcd.exists():
+    if pcd is not None and pcd.exists():
         xyz_pcd, inten_pcd, ring_pcd = read_pcd(pcd, max_points=0, with_ring=True)
         pts_pcd = (xyz_pcd if inten_pcd is None
                    else np.concatenate([xyz_pcd, inten_pcd[:, None]], 1)).astype(np.float32)

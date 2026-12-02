@@ -406,8 +406,11 @@ $PY yololite/visualize_calib.py \
   --trained yololite/runs/calib/viz_yaml/weights/last.pt \
   --out yololite/runs/calib/viz_yaml/vis \
   --model-config cfg/rc_autocalib_train.yaml \
-  --layout sample_dirs --sample 1795684153800
+  --layout sample_dirs --sample 1795684153800 \
+  --display-points 0 --pcd-dir train/xhf003_202611261709_m/output/lidar/lidar_fairy_top
 ```
+
+`--display-points 0` 表示显示原始 PCD 全量点（本批 84713 点），与旧版 `lidar2camera_projection_0.png` 的密集效果一致；模型输入仍是 4096 点。
 
 ## 6. 当前边界
 

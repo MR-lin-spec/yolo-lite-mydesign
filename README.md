@@ -105,6 +105,7 @@ CLI 显式参数
   > cfg/rc_autocalib.yaml 默认值
 ```
 
+- `train.steps` 是全局 step 上限：`0` 才按 `epochs` 跑满；例如 `2` 会在第 2 步提前停止。训练 profile 默认已设为 `0`。
 - `--model-config` 中未写的模型参数由 `cfg/rc_autocalib.yaml` 补齐。
 - 数据相关运行时字段（`img_size`、`cam_K`、`bev_size` 等）默认由数据/CLI 推导；若 YAML 显式写了 `parameters.cam_K` 等字段，则以 YAML 为准。
 - 日志中的 `config:` 是实验配置路径，`model config:` 是实际生效的 profile 路径。
@@ -114,7 +115,7 @@ CLI 显式参数
 - 预处理样本 `meta.json` 中的 `T_init` 是当前 `gt_T` 叠加扰动的训练初值；`gt_T` 用于训练损失和可视化指标。当前数据**不是**未知外参的独立标定数据。
 - 数据加载器和模型已允许 `T_init` 缺失：会以单位阵启动并记录 `identity_init_fallback`；但只有在线初始化通过门控后才输出可信 `T_final`。纯部署可直接调用 `model(image, radar, None, imu_seq=..., imu_ts=..., cam_ts=...)`。
 - 每步训练日志包含 `fallback step` JSON，列出 `time_sync_fixed_offset`、`deskew_frame_fallback`、`initializer_rejected`、`refiner_fallback`、`output_gated` 等回退码；跑通日志不等于收敛成功。
-- `visualize: true` 时训练结束自动在 `<run_dir>/vis` 输出可视化，若失败会直接报错而不再静默跳过。支持 `sample_dirs` 与 IMU 的独立可视化入口：
+- `visualize: true` 时训练结束自动在 `<run_dir>/vis` 输出可视化，若失败会直接报错而不再静默跳过。显示点云会自动从采集序列读取原始 PCD 全量（本批约 84713 点），模型输入仍用抽稀后的 `radar.npy`（4096 点）。支持 `sample_dirs`、IMU 和 `--pcd-dir` 的独立可视化入口：
 
 ```bash
 cd /media/yflzh/sdb00/Semi-Supervised-Project
@@ -125,7 +126,8 @@ $PY yololite/visualize_calib.py \
   --trained yololite/runs/calib/viz_auto/weights/last.pt \
   --out yololite/runs/calib/viz_auto/vis \
   --model-config cfg/rc_autocalib_train.yaml \
-  --layout sample_dirs --sample 1795684153800
+  --layout sample_dirs --sample 1795684153800 \
+  --display-points 0 --pcd-dir train/xhf003_202611261709_m/output/lidar/lidar_fairy_top
 ```
 
 ## 输出契约

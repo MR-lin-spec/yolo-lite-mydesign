@@ -625,6 +625,7 @@ class RCAutoCalib(nn.Module):
         steps, match_outs, perturb_logs = [], [], []
         sync_out = imu_out = deskew_out = obs_out = init_out = state_out = refiner_out = None
         imu_prior = None
+        imu_prior_active = False
         if imu_seq is not None:
             if imu_ts is None or cam_ts is None:
                 raise ValueError("imu_ts and cam_ts are required when imu_seq is provided")
@@ -662,6 +663,8 @@ class RCAutoCalib(nn.Module):
                     if not bool(valid_prior.all()):
                         mark_fallback("imu_prior_zeroed",
                                       reason="preintegration or sync invalid; prior masked to zero")
+                    else:
+                        imu_prior_active = True
                     imu_prior = (imu_prior * valid_prior.unsqueeze(-1)).to(T.dtype)
         if self.motion_compensator is not None:
             deskew_out = self.motion_compensator(
@@ -826,6 +829,7 @@ class RCAutoCalib(nn.Module):
         if not output_allowed:
             mark_fallback("output_gated",
                           can_output=can_output.detach().cpu().tolist(),
+                          failure_reason=(obs_out or {}).get("failure_reason", []),
                           reason="observability/state gate rejected T_final")
             if not self.strict_output:
                 mark_fallback("strict_output_disabled",
@@ -838,6 +842,7 @@ class RCAutoCalib(nn.Module):
                                 dtype=torch.long, device=T.device),
             "match_outs": match_outs, "perturb_logs": perturb_logs,
             "fallbacks": fallbacks, "init_source": init_source,
+            "imu_used": imu_out is not None, "imu_prior_active": imu_prior_active,
         }
         for key, value in (("sync_out", sync_out), ("imu_out", imu_out),
                            ("deskew_out", deskew_out), ("obs_out", obs_out),

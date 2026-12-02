@@ -42,6 +42,8 @@ def main():
     ap.add_argument("--layout", default="auto", choices=("auto", "flat", "sample_dirs"))
     ap.add_argument("--sample", default=None,
                     help="sample_dirs 中选择具体样本目录名；默认取第一个")
+    ap.add_argument("--pcd-dir", default=None,
+                    help="原始 PCD 目录；默认从采集序列目录自动查找")
     ap.add_argument("--model-config", default=None,
                     help="可选：用指定 profile YAML 覆盖权重中的模型配置")
     a = ap.parse_args()
@@ -72,7 +74,8 @@ def main():
 
     data = prepare_viz_data(Path(a.data_dir), cfg, (a.disp_h, a.disp_w),
                             a.display_points, a.model_points, a.seed,
-                            layout=a.layout, sample_name=a.sample)
+                            layout=a.layout, sample_name=a.sample,
+                            pcd_dir=Path(a.pcd_dir) if a.pcd_dir else None)
     if cfg.get("cam_K") is None:
         cfg["cam_K"] = data["K_model"].tolist()
 

@@ -44,6 +44,8 @@ def predict_calib(model, image_t, radar_t, T0_t, device, imu: dict = None):
         "init_status": init_out.get("init_status", "none"),
         "refiner_status": refiner_out.get("refiner_status", "none"),
         "init_source": out.get("init_source", "unknown"),
+        "imu_used": bool(out.get("imu_used", False)),
+        "imu_prior_active": bool(out.get("imu_prior_active", False)),
         "fallbacks": out.get("fallbacks", []),
     }
 
@@ -221,11 +223,13 @@ def draw_runtime_panel(before: dict, after: dict, data: dict, out_path: Path) ->
         f"before: gate={before['output_gate_ok']}, source={before['T_source']}, "
         f"can_output={before['can_output']}",
         f"before: init={before['init_status']}, init_source={before['init_source']}, "
-        f"refiner={before['refiner_status']}",
+        f"refiner={before['refiner_status']}, imu_used={before['imu_used']}, "
+        f"imu_prior={before['imu_prior_active']}",
         f"after:  gate={after['output_gate_ok']}, source={after['T_source']}, "
         f"can_output={after['can_output']}",
         f"after:  init={after['init_status']}, init_source={after['init_source']}, "
-        f"refiner={after['refiner_status']}",
+        f"refiner={after['refiner_status']}, imu_used={after['imu_used']}, "
+        f"imu_prior={after['imu_prior_active']}",
         "",
         "fallbacks (before):",
     ]
@@ -274,6 +278,8 @@ def run_visualization(model_before, model_after, data: dict, out_dir: Path,
         metrics[f"{tag}_init_status"] = pred["init_status"]
         metrics[f"{tag}_refiner_status"] = pred["refiner_status"]
         metrics[f"{tag}_init_source"] = pred["init_source"]
+        metrics[f"{tag}_imu_used"] = pred["imu_used"]
+        metrics[f"{tag}_imu_prior_active"] = pred["imu_prior_active"]
         metrics[f"{tag}_fallbacks"] = pred["fallbacks"]
 
     for name, mat in [("T_before", Tb), ("T_after", Ta), ("T_gt", Tgt),

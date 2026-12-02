@@ -92,6 +92,8 @@ def load_options(argv=None):
     add("--model-points", type=int)
     add("--model-config", help="RC-AutoCalib 分层结构/超参 YAML")
     add("--clip-len", type=int, help="按时间戳排序后的序列采样长度")
+    add("--viz-sample", help="自动可视化使用的 sample_dirs 样本名")
+    add("--pcd-dir", help="自动可视化使用的原始 PCD 目录")
     a = ap.parse_args(argv)
     cli_keys = {k for k, v in vars(a).items()
                 if v is not argparse.SUPPRESS and k != "config"}
@@ -122,6 +124,8 @@ def load_options(argv=None):
     opts.setdefault("batch_size", 2)
     opts.setdefault("model_config", "")
     opts.setdefault("clip_len", 1)
+    opts.setdefault("viz_sample", None)
+    opts.setdefault("pcd_dir", None)
     if model_cfg_path is not None:
         opts["model_config"] = str(model_cfg_path)
     opts["_cli_keys"] = sorted(cli_keys)
@@ -309,6 +313,8 @@ def main(argv=None) -> None:
             log.info("fallback step " + json.dumps(
                 {"global_step": global_step, "epoch": epoch,
                  "init_source": out.get("init_source", "unknown"),
+                 "imu_used": out.get("imu_used", False),
+                 "imu_prior_active": out.get("imu_prior_active", False),
                  "T_final_none": out.get("T_final") is None,
                  "fallbacks": out.get("fallbacks", [])},
                 ensure_ascii=False))
@@ -341,7 +347,8 @@ def main(argv=None) -> None:
         data = prepare_viz_data(
             Path(o.data_dir), cfg, disp_hw=(o.disp_h, o.disp_w),
             display_points=o.display_points, model_points=o.model_points, seed=o.seed,
-            layout=o.layout,
+            layout=o.layout, sample_name=o.viz_sample,
+            pcd_dir=Path(o.pcd_dir) if o.pcd_dir else None,
         )
         metrics = run_visualization(model_before, model_after, data,
                                     run_dir / "vis", device)
