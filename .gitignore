@@ -3,3 +3,4 @@ vis_compare/*
 *.pyc
 __pycache__/*
 runs/*
+train/*
