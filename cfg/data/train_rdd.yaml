@@ -1,0 +1,26 @@
+# main.py 的 YAML 驱动配置
+# 修改本文件后直接运行 python main.py，无需命令行参数。
+# 相对路径均按 yololite 项目根目录解析。
+
+weights: weights/Lite-YOLO-n.pt
+data: /media/yflzh/sda33/my_dataset/RDD2022China_Drone/data.yaml
+
+epochs: 100
+batch: 8
+imgsz: 640
+workers: 4
+device: null          # null=自动选择；也可填 0 / cpu
+lr0: 0.01
+patience: 120
+
+project: runs/detect
+name: litepretrain_rdd_test
+exist_ok: true
+val: true
+plots: false
+
+# 数据统计与绘图（训练前执行）
+data_stats: true
+data_stats_out: runs/detect/data_stats
+data_stats_split: train
+data_stats_per_class: 1
