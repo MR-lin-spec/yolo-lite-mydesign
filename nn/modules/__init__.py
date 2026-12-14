@@ -134,5 +134,8 @@ __all__ = (
     "C2fCIB",
     "Attention",
     "PSA",
+    "C2PSA_MALA",   # 新增：线性注意力 C2PSA
+    "Fast_C3k2",    # 新增：PConv 化 C3k2
 )
 from .OurConv import *
+from .attention_lite import C2PSA_MALA, Fast_C3k2
