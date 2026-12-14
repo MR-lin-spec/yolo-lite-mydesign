@@ -23,6 +23,7 @@ import numpy as np
 
 from yololite.data.augment import (
     Albumentations,
+    ClassBalancedCutMix,
     Compose,
     CopyPaste,
     Format,
@@ -49,6 +50,8 @@ _ALIASES = {
     "copypaste": "CopyPaste",
     "albumentations": "Albumentations",
     "selfcutmix": "SelfCutMix",
+    "classbalancedcutmix": "ClassBalancedCutMix",
+    "balancedcutmix": "ClassBalancedCutMix",
 }
 
 
@@ -107,6 +110,16 @@ def _resolve_kwargs(name, dataset, imgsz, hyp, stretch, user_kwargs, force_p):
             alpha=_hyp_get(hyp, "selfcutmix_alpha", 1.0),
             p=_hyp_get(hyp, "selfcutmix_p", 0.5),
         )
+    elif name == "ClassBalancedCutMix":
+        kwargs = dict(
+            dataset=dataset,
+            p=_hyp_get(hyp, "class_balanced_cutmix_p", 0.65),
+            context_ratio=_hyp_get(hyp, "class_balanced_cutmix_context", 0.35),
+            surplus_gamma=_hyp_get(hyp, "class_balanced_cutmix_gamma", 1.5),
+            hgain=_hyp_get(hyp, "hsv_h", 0.015),
+            sgain=_hyp_get(hyp, "hsv_s", 0.7),
+            vgain=_hyp_get(hyp, "hsv_v", 0.4),
+        )
     elif name == "MixUp":
         kwargs = dict(dataset=dataset, p=_hyp_get(hyp, "mixup", 0.0))
     elif name == "CopyPaste":
@@ -137,6 +150,7 @@ def create_augment_op(spec, dataset, imgsz, hyp, stretch=False, force_p=False):
         "RandomHSV": RandomHSV,
         "RandomFlip": RandomFlip,
         "SelfCutMix": SelfCutMix,
+        "ClassBalancedCutMix": ClassBalancedCutMix,
         "MixUp": MixUp,
         "CopyPaste": CopyPaste,
         "Albumentations": Albumentations,

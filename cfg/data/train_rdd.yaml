@@ -27,15 +27,14 @@ data_stats_per_class: 1
 
 # 数据增强操作（YAML 驱动；留空则使用框架默认 v8_transforms）
 augment_ops:
-  - name: Mosaic
-    kwargs: {p: 1.0, n: 4}
-  - name: RandomPerspective
+  # 以下操作均不改变实例数量
   - name: RandomHSV
   - name: Albumentations
   - name: RandomFlip
     kwargs: {direction: horizontal, p: 0.5}
-  - name: SelfCutMix
-    kwargs: {p: 0.5}
+  # 等量替换：移除多数类框、补入少数类框，总量保持不变
+  - name: ClassBalancedCutMix
+    kwargs: {p: 0.68, context_ratio: 0.35, surplus_gamma: 2.0}
 
 # 增强后示例绘图（训练前执行，输出到 runs 目录）
 augment_viz: true

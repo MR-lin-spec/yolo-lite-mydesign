@@ -610,6 +610,191 @@ class SelfCutMix:
         labels["img"] = source
         return labels
 
+class ClassBalancedCutMix:
+    """类别均衡 CutMix：等量替换多数类框为少数类框，保持实例总数不变。
+
+    与简单复制粘贴不同：
+    - 从少数类图像中裁剪“目标框 + 周围上下文”的补丁
+    - 对补丁做 HSV 抖动与随机翻转
+    - 缩放到被移除多数类框的位置并贴回
+    - 移除 1 个多数类框、补入 1 个少数类框，实例总数不变
+    """
+
+    def __init__(
+        self,
+        dataset,
+        p=0.65,
+        nc=None,
+        context_ratio=0.35,
+        surplus_gamma=1.5,
+        hgain=0.015,
+        sgain=0.7,
+        vgain=0.4,
+    ):
+        assert 0.0 <= p <= 1.0, f"p must be in [0, 1], got {p}."
+        self.dataset = dataset
+        self.p = p
+        self.context_ratio = max(0.0, context_ratio)
+        self.surplus_gamma = max(1.0, float(surplus_gamma))
+        self.hsv = RandomHSV(hgain=hgain, sgain=sgain, vgain=vgain)
+
+        names = getattr(dataset, "data", {}).get("names", {})
+        self.nc = int(nc or len(names))
+        counts = np.zeros(self.nc, dtype=np.float64)
+        self.donor_indices = {c: [] for c in range(self.nc)}
+        for idx, label in enumerate(dataset.labels):
+            cls = np.asarray(label["cls"]).reshape(-1).astype(np.int64)
+            cls = cls[(cls >= 0) & (cls < self.nc)]
+            if len(cls):
+                counts += np.bincount(cls, minlength=self.nc)
+                for c in np.unique(cls):
+                    self.donor_indices[int(c)].append(idx)
+
+        self.target = counts.sum() / max(self.nc, 1)
+        self.surplus = np.maximum(counts - self.target, 0.0)
+        self.deficit = np.maximum(self.target - counts, 0.0)
+        if self.surplus.sum() <= 0 or self.deficit.sum() <= 0:
+            self.p = 0.0
+
+    def _sample_classes(self, cls):
+        remove_candidates = [
+            i for i, c in enumerate(cls.reshape(-1)) if self.surplus[int(c)] > 0
+        ]
+        if not remove_candidates or self.deficit.sum() <= 0:
+            return None, None
+        remove_weights = [
+            self.surplus[int(cls.reshape(-1)[i])] ** self.surplus_gamma
+            for i in remove_candidates
+        ]
+        remove_idx = random.choices(remove_candidates, weights=remove_weights, k=1)[0]
+
+        donor_classes = [c for c in range(self.nc) if self.deficit[c] > 0 and self.donor_indices[c]]
+        if not donor_classes:
+            return None, None
+        donor_weights = [self.deficit[c] for c in donor_classes]
+        donor_cls = random.choices(donor_classes, weights=donor_weights, k=1)[0]
+        return remove_idx, donor_cls
+
+    def _crop_donor_patch(self, donor_cls):
+        for _ in range(10):
+            donor_idx = random.choice(self.donor_indices[donor_cls])
+            donor_label = self.dataset.labels[donor_idx]
+            donor_img = cv2.imread(str(donor_label["im_file"]))
+            if donor_img is None:
+                continue
+
+            dh, dw = donor_img.shape[:2]
+            cls = np.asarray(donor_label["cls"]).reshape(-1).astype(np.int64)
+            boxes = np.asarray(donor_label["bboxes"], dtype=np.float32).reshape(-1, 4)
+            choices = np.where(cls == donor_cls)[0]
+            if not len(choices):
+                continue
+            box_idx = int(random.choice(choices))
+            cx, cy, bw, bh = boxes[box_idx]  # normalized xywh
+            x1 = int((cx - bw / 2) * dw)
+            y1 = int((cy - bh / 2) * dh)
+            x2 = int((cx + bw / 2) * dw)
+            y2 = int((cy + bh / 2) * dh)
+            if x2 <= x1 or y2 <= y1:
+                continue
+
+            pw = min(dw, max(16, int((x2 - x1) * (1 + 2 * self.context_ratio))))
+            ph = min(dh, max(16, int((y2 - y1) * (1 + 2 * self.context_ratio))))
+            px1 = int(np.clip((x1 + x2) / 2 - pw / 2, 0, dw - pw))
+            py1 = int(np.clip((y1 + y2) / 2 - ph / 2, 0, dh - ph))
+            patch = donor_img[py1 : py1 + ph, px1 : px1 + pw].copy()
+            rel = np.array(
+                [
+                    max(0, x1 - px1),
+                    max(0, y1 - py1),
+                    min(pw, x2 - px1),
+                    min(ph, y2 - py1),
+                ],
+                dtype=np.float32,
+            )
+            if rel[2] <= rel[0] or rel[3] <= rel[1]:
+                continue
+            return patch, rel
+        return None, None
+
+    def __call__(self, labels):
+        if random.random() >= self.p:
+            return labels
+
+        img = labels["img"]
+        height, width = img.shape[:2]
+        instances = labels["instances"]
+        original_format = instances._bboxes.format
+        original_normalized = instances.normalized
+        instances.convert_bbox(format="xyxy")
+        instances.denormalize(width, height)
+
+        bboxes = np.asarray(instances.bboxes, dtype=np.float32).copy()
+        cls = np.asarray(labels["cls"]).reshape(-1).copy()
+        if len(cls) != len(bboxes):
+            return labels
+
+        remove_idx, donor_cls = self._sample_classes(cls)
+        if remove_idx is None:
+            return labels
+        patch, rel = self._crop_donor_patch(donor_cls)
+        if patch is None:
+            return labels
+
+        patch_h, patch_w = patch.shape[:2]
+        if random.random() < 0.5:
+            patch = patch[:, ::-1].copy()
+            rel[[0, 2]] = patch_w - rel[[2, 0]]
+        jittered = {"img": patch}
+        self.hsv(jittered)
+        patch = jittered["img"]
+
+        rx1, ry1, rx2, ry2 = bboxes[remove_idx]
+        rw = max(8, int(rx2 - rx1))
+        rh = max(8, int(ry2 - ry1))
+        rx1 = int(np.clip(rx1, 0, width - 1))
+        ry1 = int(np.clip(ry1, 0, height - 1))
+        rx2 = min(width, rx1 + rw)
+        ry2 = min(height, ry1 + rh)
+        rw, rh = rx2 - rx1, ry2 - ry1
+        if rw <= 0 or rh <= 0:
+            return labels
+
+        resized = cv2.resize(patch, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        img[ry1:ry2, rx1:rx2] = resized
+        labels["img"] = img
+
+        sx, sy = rw / patch_w, rh / patch_h
+        new_box = np.array(
+            [
+                rx1 + rel[0] * sx,
+                ry1 + rel[1] * sy,
+                rx1 + rel[2] * sx,
+                ry1 + rel[3] * sy,
+            ],
+            dtype=np.float32,
+        )
+        new_box[[0, 2]] = np.clip(new_box[[0, 2]], 0, width)
+        new_box[[1, 3]] = np.clip(new_box[[1, 3]], 0, height)
+        if new_box[2] - new_box[0] < 2 or new_box[3] - new_box[1] < 2:
+            return labels
+
+        keep = np.arange(len(cls)) != remove_idx
+        bboxes = np.concatenate([bboxes[keep], new_box[None, :]], axis=0)
+        cls = np.concatenate(
+            [cls[keep], np.array([donor_cls], dtype=cls.dtype)], axis=0
+        )
+
+        new_instances = Instances(bboxes, bbox_format="xyxy", normalized=False)
+        if original_format != "xyxy":
+            new_instances.convert_bbox(format=original_format)
+        if original_normalized:
+            new_instances.normalize(width, height)
+        labels["instances"] = new_instances
+        labels["cls"] = cls.reshape(-1, 1) if np.asarray(labels["cls"]).ndim > 1 else cls
+        return labels
+
+
 class RandomFlip:
     """
     Applies a random horizontal or vertical flip to an image with a given probability.
