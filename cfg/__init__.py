@@ -75,8 +75,12 @@ CFG_INT_KEYS = {  # integer-only arguments
     "line_width",
     "nbs",
     "save_period",
+    "augment_viz_per_op",
+    "augment_stats_samples",
 }
 CFG_BOOL_KEYS = {  # boolean-only arguments
+    "augment_viz",
+    "augment_stats",
     "save",
     "exist_ok",
     "verbose",

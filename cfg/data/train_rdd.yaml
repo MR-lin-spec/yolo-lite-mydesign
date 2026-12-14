@@ -24,3 +24,25 @@ data_stats: true
 data_stats_out: runs/detect/data_stats
 data_stats_split: train
 data_stats_per_class: 1
+
+# 数据增强操作（YAML 驱动；留空则使用框架默认 v8_transforms）
+augment_ops:
+  - name: Mosaic
+    kwargs: {p: 1.0, n: 4}
+  - name: RandomPerspective
+  - name: RandomHSV
+  - name: Albumentations
+  - name: RandomFlip
+    kwargs: {direction: horizontal, p: 0.5}
+  - name: SelfCutMix
+    kwargs: {p: 0.5}
+
+# 增强后示例绘图（训练前执行，输出到 runs 目录）
+augment_viz: true
+augment_viz_dir: runs/detect/augment
+augment_viz_per_op: 1
+
+# 增强后再次统计类别并绘图（训练前执行）
+augment_stats: true
+augment_stats_out: runs/detect/augment_stats
+augment_stats_samples: 200

@@ -11,6 +11,7 @@ from .augment import (
     SelfCutMix,
     v8_transforms,
 )
+from .augment_factory import build_augment_ops, parse_op_spec
 from .utils import (
     get_hash,
     img2label_paths,
@@ -275,10 +276,14 @@ class YOLODataset(Dataset):
 
     def build_transforms(self, hyp=None):
         """构建图像转换函数。"""
+        augment_ops = getattr(hyp, "augment_ops", None)
         if self.augment:  # 如果使用数据增强
             hyp.mosaic = hyp.mosaic if self.augment and not self.rect else 0.0  # 设置马赛克比例
             hyp.mixup = hyp.mixup if self.augment and not self.rect else 0.0  # 设置混合比例
-            transforms = v8_transforms(self, self.imgsz, hyp)  # 构建数据增强转换
+            if augment_ops:
+                transforms = build_augment_ops(augment_ops, self, self.imgsz, hyp)  # YAML 指定操作
+            else:
+                transforms = v8_transforms(self, self.imgsz, hyp)  # 默认增强流水线
         else:
             transforms = Compose([LetterBox(new_shape=(self.imgsz, self.imgsz), scaleup=False)])  # 如果不使用增强，设置为固定大小
         transforms.append(
@@ -321,6 +326,12 @@ class YOLODataset(Dataset):
         hyp.mosaic = 0.0  # 设置马赛克比例为 0.0
         hyp.copy_paste = 0.0  # 保持与之前版本一致
         hyp.mixup = 0.0  # 保持与之前版本一致
+        augment_ops = getattr(hyp, "augment_ops", None)
+        if augment_ops:
+            disabled = {"Mosaic", "MixUp", "CopyPaste"}
+            hyp.augment_ops = [
+                spec for spec in augment_ops if parse_op_spec(spec)[0] not in disabled
+            ]
         self.transforms = self.build_transforms(hyp)  # 更新转换
 
     @staticmethod

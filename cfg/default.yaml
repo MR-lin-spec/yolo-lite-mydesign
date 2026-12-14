@@ -102,6 +102,13 @@ mixup: 0.0  # (float) 图像混合（概率）
 copy_paste: 0.0  # (float) 分段复制粘贴（概率）
 copy_paste_mode: "flip"  # (str) 执行复制粘贴增强的方法（翻转、混合）
 auto_augment: randaugment  # (str) 分类的自动增强策略（randaugment、autoaugment、augmix）
+augment_ops: []  # (list) YAML 指定的数据增强操作；为空时使用默认 v8_transforms
+augment_viz: False  # (bool) 是否为每个增强操作生成带框示例图
+augment_viz_dir: runs/detect/augment  # (str) 增强示例图输出目录
+augment_viz_per_op: 1  # (int) 每个增强操作生成的示例图数量
+augment_stats: False  # (bool) 是否统计增强后的类别分布并绘图
+augment_stats_out: runs/detect/augment_stats  # (str) 增强后统计图表输出目录
+augment_stats_samples: 200  # (int) 参与增强后统计的图像数；<=0 表示全部
 
 # Export settings ------------------------------------------------------------------------------------------------------
 format: torchscript  # (str) 目标格式: torchscript|onnx|openvino|engine|coreml|saved_model|tflite|etc
