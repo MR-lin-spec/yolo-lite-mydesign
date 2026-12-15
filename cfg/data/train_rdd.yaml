@@ -5,7 +5,7 @@
 weights: weights/Lite-YOLO-n.pt
 data: /media/yflzh/sda33/my_dataset/RDD2022China_Drone/data.yaml
 
-epochs: 100
+epochs: 200
 batch: 8
 imgsz: 640
 workers: 4
@@ -44,4 +44,4 @@ augment_viz_per_op: 1
 # 增强后再次统计类别并绘图（训练前执行）
 augment_stats: true
 augment_stats_out: runs/detect/augment_stats
-augment_stats_samples: 200
+augment_stats_samples: 0  # 0 表示使用全部有效标注图像

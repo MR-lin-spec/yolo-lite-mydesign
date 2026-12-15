@@ -39,7 +39,7 @@ def _count_classes(class_ids, nc):
     return np.bincount(cls, minlength=nc)
 
 
-def _plot_before_after(names, before, after, out_path):
+def _plot_before_after(names, before, after, out_path, samples):
     nc = len(names)
     x = np.arange(nc)
     width = 0.36
@@ -53,14 +53,14 @@ def _plot_before_after(names, before, after, out_path):
     ax.set_xticks(x)
     ax.set_xticklabels([f"{i}: {names[i]}" for i in range(nc)], rotation=25, ha="right")
     ax.set_ylabel("Instances")
-    ax.set_title("Class counts before vs after augmentation")
+    ax.set_title(f"Class counts before vs after augmentation (images={samples})")
     ax.legend()
     fig.tight_layout()
     fig.savefig(out_path, dpi=160)
     plt.close(fig)
 
 
-def plot_augmented_class_stats(data_yaml, out_dir, ops, imgsz=640, samples=200, seed=0):
+def plot_augmented_class_stats(data_yaml, out_dir, ops, imgsz=640, samples=0, seed=0):
     """统计并绘制增强前后每个类别的数量对比。
 
     Args:
@@ -119,7 +119,9 @@ def plot_augmented_class_stats(data_yaml, out_dir, ops, imgsz=640, samples=200, 
         out = pipeline(label)
         after += _count_classes(out["cls"], nc)
 
-    _plot_before_after(names, before, after, out_dir / "augmented_class_counts.png")
+    _plot_before_after(
+        names, before, after, out_dir / "augmented_class_counts.png", len(selected)
+    )
 
     with open(out_dir / "augmented_class_counts.csv", "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
