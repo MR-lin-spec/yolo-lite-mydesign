@@ -5,7 +5,7 @@
 weights: weights/Lite-YOLO-n.pt
 data: /media/yflzh/sda33/my_dataset/RDD2022China_Drone/data.yaml
 
-epochs: 200
+epochs: 150
 batch: 8
 imgsz: 640
 workers: 4
@@ -14,7 +14,7 @@ lr0: 0.01
 patience: 120
 
 project: runs/detect
-name: litepretrain_rdd_test
+name: litepretrain_rdd_test_2
 exist_ok: true
 val: true
 plots: false
@@ -32,9 +32,9 @@ augment_ops:
   - name: Albumentations
   - name: RandomFlip
     kwargs: {direction: horizontal, p: 0.5}
-  # 等量替换：移除多数类框、补入少数类框，总量保持不变
-  - name: ClassBalancedCutMix
-    kwargs: {p: 0.68, context_ratio: 0.35, surplus_gamma: 2.0}
+  # 少数类增补：保留全部多数类框，只额外补入少数类框
+  - name: MinorityBoostCutMix
+    kwargs: {p: 0.85, context_ratio: 0.35, target_ratio: 1.0, max_add: 2, iou_thres: 0.3}
 
 # 增强后示例绘图（训练前执行，输出到 runs 目录）
 augment_viz: true

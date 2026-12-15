@@ -29,6 +29,7 @@ ARGV = sys.argv or ["", ""]  # sometimes sys.argv = []
 # Define keys for arg type checks
 CFG_FLOAT_KEYS = {  # integer or float arguments, i.e. x=2 and x=2.0
     "class_balanced_cutmix_gamma",
+    "class_balanced_cutmix_target_ratio",
     "warmup_epochs",
     "box",
     "cls",
@@ -62,6 +63,7 @@ CFG_FRACTION_KEYS = {  # fractional float arguments with 0.0<=values<=1.0
     "copy_paste",
     "class_balanced_cutmix_p",
     "class_balanced_cutmix_context",
+    "class_balanced_cutmix_iou_thres",
     "conf",
     "iou",
     "fraction",
@@ -80,6 +82,7 @@ CFG_INT_KEYS = {  # integer-only arguments
     "save_period",
     "augment_viz_per_op",
     "augment_stats_samples",
+    "class_balanced_cutmix_max_add",
 }
 CFG_BOOL_KEYS = {  # boolean-only arguments
     "augment_viz",

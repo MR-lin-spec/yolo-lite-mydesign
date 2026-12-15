@@ -52,6 +52,8 @@ _ALIASES = {
     "selfcutmix": "SelfCutMix",
     "classbalancedcutmix": "ClassBalancedCutMix",
     "balancedcutmix": "ClassBalancedCutMix",
+    "minorityboostcutmix": "ClassBalancedCutMix",
+    "minorityboost": "ClassBalancedCutMix",
 }
 
 
@@ -113,9 +115,12 @@ def _resolve_kwargs(name, dataset, imgsz, hyp, stretch, user_kwargs, force_p):
     elif name == "ClassBalancedCutMix":
         kwargs = dict(
             dataset=dataset,
-            p=_hyp_get(hyp, "class_balanced_cutmix_p", 0.65),
+            p=_hyp_get(hyp, "class_balanced_cutmix_p", 0.7),
             context_ratio=_hyp_get(hyp, "class_balanced_cutmix_context", 0.35),
             surplus_gamma=_hyp_get(hyp, "class_balanced_cutmix_gamma", 1.5),
+            target_ratio=_hyp_get(hyp, "class_balanced_cutmix_target_ratio", 1.0),
+            max_add=_hyp_get(hyp, "class_balanced_cutmix_max_add", 2),
+            iou_thres=_hyp_get(hyp, "class_balanced_cutmix_iou_thres", 0.3),
             hgain=_hyp_get(hyp, "hsv_h", 0.015),
             sgain=_hyp_get(hyp, "hsv_s", 0.7),
             vgain=_hyp_get(hyp, "hsv_v", 0.4),

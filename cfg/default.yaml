@@ -109,9 +109,12 @@ augment_viz_per_op: 1  # (int) 每个增强操作生成的示例图数量
 augment_stats: False  # (bool) 是否统计增强后的类别分布并绘图
 augment_stats_out: runs/detect/augment_stats  # (str) 增强后统计图表输出目录
 augment_stats_samples: 200  # (int) 参与增强后统计的图像数；<=0 表示全部
-class_balanced_cutmix_p: 0.65  # (float) 类别均衡 CutMix 的逐图替换概率
+class_balanced_cutmix_p: 0.85  # (float) 少数类增补 CutMix 的单次增补概率
 class_balanced_cutmix_context: 0.35  # (float) 少数类裁剪补丁的上下文比例
-class_balanced_cutmix_gamma: 1.5  # (float) 过剩类别的移除权重指数，越大越偏向最过剩类别
+class_balanced_cutmix_gamma: 1.5  # (float) 兼容旧配置，当前不再使用
+class_balanced_cutmix_target_ratio: 1.0  # (float) 少数类目标数量相对最多类别的比例
+class_balanced_cutmix_max_add: 2  # (int) 单张图最多增补的少数类框数
+class_balanced_cutmix_iou_thres: 0.3  # (float) 增补框与已有框的最大允许 IoU
 
 # Export settings ------------------------------------------------------------------------------------------------------
 format: torchscript  # (str) 目标格式: torchscript|onnx|openvino|engine|coreml|saved_model|tflite|etc

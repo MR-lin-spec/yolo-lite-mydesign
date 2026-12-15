@@ -611,31 +611,37 @@ class SelfCutMix:
         return labels
 
 class ClassBalancedCutMix:
-    """类别均衡 CutMix：等量替换多数类框为少数类框，保持实例总数不变。
+    """少数类增补 CutMix：保留全部多数类框，额外补入少数类框。
 
-    与简单复制粘贴不同：
-    - 从少数类图像中裁剪“目标框 + 周围上下文”的补丁
-    - 对补丁做 HSV 抖动与随机翻转
-    - 缩放到被移除多数类框的位置并贴回
-    - 移除 1 个多数类框、补入 1 个少数类框，实例总数不变
+    - 目标数量默认取当前最多类别的实例数（target_ratio=1.0）
+    - 不再删除/替换多数类框，原有类别框全部保留并继续参与训练
+    - 从少数类图像裁剪“目标框 + 上下文”补丁，做 HSV 抖动与随机翻转后贴回
+    - 每张贴回只新增 1 个少数类框，直到该类达到目标数量
+    - surplus_gamma 仅为兼容旧 YAML 保留，当前不再使用
     """
 
     def __init__(
         self,
         dataset,
-        p=0.65,
+        p=0.7,
         nc=None,
         context_ratio=0.35,
         surplus_gamma=1.5,
+        target_ratio=1.0,
+        max_add=2,
+        iou_thres=0.3,
         hgain=0.015,
         sgain=0.7,
         vgain=0.4,
     ):
         assert 0.0 <= p <= 1.0, f"p must be in [0, 1], got {p}."
+        assert target_ratio > 0, f"target_ratio must be positive, got {target_ratio}."
         self.dataset = dataset
         self.p = p
         self.context_ratio = max(0.0, context_ratio)
-        self.surplus_gamma = max(1.0, float(surplus_gamma))
+        self.target_ratio = float(target_ratio)
+        self.max_add = max(1, int(max_add))
+        self.iou_thres = float(iou_thres)
         self.hsv = RandomHSV(hgain=hgain, sgain=sgain, vgain=vgain)
 
         names = getattr(dataset, "data", {}).get("names", {})
@@ -650,30 +656,20 @@ class ClassBalancedCutMix:
                 for c in np.unique(cls):
                     self.donor_indices[int(c)].append(idx)
 
-        self.target = counts.sum() / max(self.nc, 1)
-        self.surplus = np.maximum(counts - self.target, 0.0)
+        self.target = counts.max() * self.target_ratio if len(counts) else 0.0
+        self.current_counts = counts.copy()
         self.deficit = np.maximum(self.target - counts, 0.0)
-        if self.surplus.sum() <= 0 or self.deficit.sum() <= 0:
-            self.p = 0.0
 
-    def _sample_classes(self, cls):
-        remove_candidates = [
-            i for i, c in enumerate(cls.reshape(-1)) if self.surplus[int(c)] > 0
+    def _sample_donor_class(self):
+        candidates = [
+            c
+            for c in range(self.nc)
+            if self.current_counts[c] < self.target and self.donor_indices[c]
         ]
-        if not remove_candidates or self.deficit.sum() <= 0:
-            return None, None
-        remove_weights = [
-            self.surplus[int(cls.reshape(-1)[i])] ** self.surplus_gamma
-            for i in remove_candidates
-        ]
-        remove_idx = random.choices(remove_candidates, weights=remove_weights, k=1)[0]
-
-        donor_classes = [c for c in range(self.nc) if self.deficit[c] > 0 and self.donor_indices[c]]
-        if not donor_classes:
-            return None, None
-        donor_weights = [self.deficit[c] for c in donor_classes]
-        donor_cls = random.choices(donor_classes, weights=donor_weights, k=1)[0]
-        return remove_idx, donor_cls
+        if not candidates:
+            return None
+        weights = [self.target - self.current_counts[c] for c in candidates]
+        return random.choices(candidates, weights=weights, k=1)[0]
 
     def _crop_donor_patch(self, donor_cls):
         for _ in range(10):
@@ -717,13 +713,26 @@ class ClassBalancedCutMix:
             return patch, rel
         return None, None
 
-    def __call__(self, labels):
-        if random.random() >= self.p:
-            return labels
+    @staticmethod
+    def _max_iou(box, boxes):
+        if len(boxes) == 0:
+            return 0.0
+        xx1 = np.maximum(box[0], boxes[:, 0])
+        yy1 = np.maximum(box[1], boxes[:, 1])
+        xx2 = np.minimum(box[2], boxes[:, 2])
+        yy2 = np.minimum(box[3], boxes[:, 3])
+        inter = np.maximum(0, xx2 - xx1) * np.maximum(0, yy2 - yy1)
+        area_box = max(0.0, (box[2] - box[0]) * (box[3] - box[1]))
+        area_boxes = np.maximum(0, (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1]))
+        union = area_box + area_boxes - inter + 1e-6
+        return float(np.max(inter / union))
 
+    def __call__(self, labels):
         img = labels["img"]
         height, width = img.shape[:2]
-        instances = labels["instances"]
+
+        original_cls_ndim = np.asarray(labels["cls"]).ndim
+        instances = deepcopy(labels["instances"])
         original_format = instances._bboxes.format
         original_normalized = instances.normalized
         instances.convert_bbox(format="xyxy")
@@ -734,56 +743,66 @@ class ClassBalancedCutMix:
         if len(cls) != len(bboxes):
             return labels
 
-        remove_idx, donor_cls = self._sample_classes(cls)
-        if remove_idx is None:
+        added = 0
+        for _ in range(self.max_add):
+            if random.random() >= self.p:
+                break
+            donor_cls = self._sample_donor_class()
+            if donor_cls is None:
+                break
+            patch, rel = self._crop_donor_patch(donor_cls)
+            if patch is None:
+                continue
+
+            patch_h, patch_w = patch.shape[:2]
+            if random.random() < 0.5:
+                patch = patch[:, ::-1].copy()
+                rel[[0, 2]] = patch_w - rel[[2, 0]]
+            jittered = {"img": patch}
+            self.hsv(jittered)
+            patch = jittered["img"]
+
+            scale = random.uniform(0.85, 1.15)
+            paste_w = min(width, max(8, int(patch_w * scale)))
+            paste_h = min(height, max(8, int(patch_h * scale)))
+            sx, sy = paste_w / patch_w, paste_h / patch_h
+
+            placed = None
+            for _ in range(20):
+                px = random.randint(0, width - paste_w)
+                py = random.randint(0, height - paste_h)
+                new_box = np.array(
+                    [
+                        px + rel[0] * sx,
+                        py + rel[1] * sy,
+                        px + rel[2] * sx,
+                        py + rel[3] * sy,
+                    ],
+                    dtype=np.float32,
+                )
+                new_box[[0, 2]] = np.clip(new_box[[0, 2]], 0, width)
+                new_box[[1, 3]] = np.clip(new_box[[1, 3]], 0, height)
+                if new_box[2] - new_box[0] < 2 or new_box[3] - new_box[1] < 2:
+                    continue
+                if self._max_iou(new_box, bboxes) > self.iou_thres:
+                    continue
+                placed = (px, py, new_box)
+                break
+            if placed is None:
+                continue
+
+            px, py, new_box = placed
+            resized = cv2.resize(patch, (paste_w, paste_h), interpolation=cv2.INTER_LINEAR)
+            img[py : py + paste_h, px : px + paste_w] = resized
+            labels["img"] = img
+
+            bboxes = np.concatenate([bboxes, new_box[None, :]], axis=0)
+            cls = np.concatenate([cls, np.array([donor_cls], dtype=cls.dtype)], axis=0)
+            self.current_counts[donor_cls] += 1
+            added += 1
+
+        if added == 0:
             return labels
-        patch, rel = self._crop_donor_patch(donor_cls)
-        if patch is None:
-            return labels
-
-        patch_h, patch_w = patch.shape[:2]
-        if random.random() < 0.5:
-            patch = patch[:, ::-1].copy()
-            rel[[0, 2]] = patch_w - rel[[2, 0]]
-        jittered = {"img": patch}
-        self.hsv(jittered)
-        patch = jittered["img"]
-
-        rx1, ry1, rx2, ry2 = bboxes[remove_idx]
-        rw = max(8, int(rx2 - rx1))
-        rh = max(8, int(ry2 - ry1))
-        rx1 = int(np.clip(rx1, 0, width - 1))
-        ry1 = int(np.clip(ry1, 0, height - 1))
-        rx2 = min(width, rx1 + rw)
-        ry2 = min(height, ry1 + rh)
-        rw, rh = rx2 - rx1, ry2 - ry1
-        if rw <= 0 or rh <= 0:
-            return labels
-
-        resized = cv2.resize(patch, (rw, rh), interpolation=cv2.INTER_LINEAR)
-        img[ry1:ry2, rx1:rx2] = resized
-        labels["img"] = img
-
-        sx, sy = rw / patch_w, rh / patch_h
-        new_box = np.array(
-            [
-                rx1 + rel[0] * sx,
-                ry1 + rel[1] * sy,
-                rx1 + rel[2] * sx,
-                ry1 + rel[3] * sy,
-            ],
-            dtype=np.float32,
-        )
-        new_box[[0, 2]] = np.clip(new_box[[0, 2]], 0, width)
-        new_box[[1, 3]] = np.clip(new_box[[1, 3]], 0, height)
-        if new_box[2] - new_box[0] < 2 or new_box[3] - new_box[1] < 2:
-            return labels
-
-        keep = np.arange(len(cls)) != remove_idx
-        bboxes = np.concatenate([bboxes[keep], new_box[None, :]], axis=0)
-        cls = np.concatenate(
-            [cls[keep], np.array([donor_cls], dtype=cls.dtype)], axis=0
-        )
 
         new_instances = Instances(bboxes, bbox_format="xyxy", normalized=False)
         if original_format != "xyxy":
@@ -791,7 +810,7 @@ class ClassBalancedCutMix:
         if original_normalized:
             new_instances.normalize(width, height)
         labels["instances"] = new_instances
-        labels["cls"] = cls.reshape(-1, 1) if np.asarray(labels["cls"]).ndim > 1 else cls
+        labels["cls"] = cls.reshape(-1, 1) if original_cls_ndim > 1 else cls
         return labels
 
 
