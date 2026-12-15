@@ -121,6 +121,7 @@ def _resolve_kwargs(name, dataset, imgsz, hyp, stretch, user_kwargs, force_p):
             target_ratio=_hyp_get(hyp, "class_balanced_cutmix_target_ratio", 1.0),
             max_add=_hyp_get(hyp, "class_balanced_cutmix_max_add", 2),
             iou_thres=_hyp_get(hyp, "class_balanced_cutmix_iou_thres", 0.3),
+            patch_overlap_thres=_hyp_get(hyp, "class_balanced_cutmix_patch_overlap", 0.02),
             hgain=_hyp_get(hyp, "hsv_h", 0.015),
             sgain=_hyp_get(hyp, "hsv_s", 0.7),
             vgain=_hyp_get(hyp, "hsv_v", 0.4),

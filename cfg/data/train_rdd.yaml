@@ -34,7 +34,7 @@ augment_ops:
     kwargs: {direction: horizontal, p: 0.5}
   # 少数类增补：保留全部多数类框，只额外补入少数类框
   - name: MinorityBoostCutMix
-    kwargs: {p: 0.85, context_ratio: 0.35, target_ratio: 1.0, max_add: 2, iou_thres: 0.3}
+    kwargs: {p: 0.85, context_ratio: 0.35, target_ratio: 1.0, max_add: 2, iou_thres: 0.3, patch_overlap_thres: 0.02}
 
 # 增强后示例绘图（训练前执行，输出到 runs 目录）
 augment_viz: true

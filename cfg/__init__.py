@@ -64,6 +64,7 @@ CFG_FRACTION_KEYS = {  # fractional float arguments with 0.0<=values<=1.0
     "class_balanced_cutmix_p",
     "class_balanced_cutmix_context",
     "class_balanced_cutmix_iou_thres",
+    "class_balanced_cutmix_patch_overlap",
     "conf",
     "iou",
     "fraction",

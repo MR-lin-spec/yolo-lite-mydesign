@@ -630,6 +630,7 @@ class ClassBalancedCutMix:
         target_ratio=1.0,
         max_add=2,
         iou_thres=0.3,
+        patch_overlap_thres=0.02,
         hgain=0.015,
         sgain=0.7,
         vgain=0.4,
@@ -642,6 +643,7 @@ class ClassBalancedCutMix:
         self.target_ratio = float(target_ratio)
         self.max_add = max(1, int(max_add))
         self.iou_thres = float(iou_thres)
+        self.patch_overlap_thres = float(patch_overlap_thres)
         self.hsv = RandomHSV(hgain=hgain, sgain=sgain, vgain=vgain)
 
         names = getattr(dataset, "data", {}).get("names", {})
@@ -710,6 +712,21 @@ class ClassBalancedCutMix:
             )
             if rel[2] <= rel[0] or rel[3] <= rel[1]:
                 continue
+
+            # 补丁上下文里不能混入其它标注框，否则会把无标注目标贴进图像
+            abs_boxes = np.stack(
+                [
+                    (boxes[:, 0] - boxes[:, 2] / 2) * dw,
+                    (boxes[:, 1] - boxes[:, 3] / 2) * dh,
+                    (boxes[:, 0] + boxes[:, 2] / 2) * dw,
+                    (boxes[:, 1] + boxes[:, 3] / 2) * dh,
+                ],
+                axis=1,
+            ).astype(np.float32)
+            other_boxes = np.delete(abs_boxes, box_idx, axis=0)
+            patch_box = np.array([px1, py1, px1 + pw, py1 + ph], dtype=np.float32)
+            if self._max_ioa(patch_box, other_boxes) > self.patch_overlap_thres:
+                continue
             return patch, rel
         return None, None
 
@@ -726,6 +743,21 @@ class ClassBalancedCutMix:
         area_boxes = np.maximum(0, (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1]))
         union = area_box + area_boxes - inter + 1e-6
         return float(np.max(inter / union))
+
+    @staticmethod
+    def _max_ioa(box, boxes):
+        """box 覆盖已有框的最大比例，用于避免补丁遮挡已有目标。"""
+        if len(boxes) == 0:
+            return 0.0
+        xx1 = np.maximum(box[0], boxes[:, 0])
+        yy1 = np.maximum(box[1], boxes[:, 1])
+        xx2 = np.minimum(box[2], boxes[:, 2])
+        yy2 = np.minimum(box[3], boxes[:, 3])
+        inter = np.maximum(0, xx2 - xx1) * np.maximum(0, yy2 - yy1)
+        area_boxes = np.maximum(
+            0, (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+        )
+        return float(np.max(inter / (area_boxes + 1e-6)))
 
     def __call__(self, labels):
         img = labels["img"]
@@ -763,35 +795,44 @@ class ClassBalancedCutMix:
             patch = jittered["img"]
 
             scale = random.uniform(0.85, 1.15)
-            paste_w = min(width, max(8, int(patch_w * scale)))
-            paste_h = min(height, max(8, int(patch_h * scale)))
-            sx, sy = paste_w / patch_w, paste_h / patch_h
+            base_w = min(width, max(8, int(patch_w * scale)))
+            base_h = min(height, max(8, int(patch_h * scale)))
 
             placed = None
-            for _ in range(20):
-                px = random.randint(0, width - paste_w)
-                py = random.randint(0, height - paste_h)
-                new_box = np.array(
-                    [
-                        px + rel[0] * sx,
-                        py + rel[1] * sy,
-                        px + rel[2] * sx,
-                        py + rel[3] * sy,
-                    ],
-                    dtype=np.float32,
-                )
-                new_box[[0, 2]] = np.clip(new_box[[0, 2]], 0, width)
-                new_box[[1, 3]] = np.clip(new_box[[1, 3]], 0, height)
-                if new_box[2] - new_box[0] < 2 or new_box[3] - new_box[1] < 2:
-                    continue
-                if self._max_iou(new_box, bboxes) > self.iou_thres:
-                    continue
-                placed = (px, py, new_box)
-                break
+            for shrink in (1.0, 0.9, 0.8):
+                cur_w = max(8, int(base_w * shrink))
+                cur_h = max(8, int(base_h * shrink))
+                cur_sx, cur_sy = cur_w / patch_w, cur_h / patch_h
+                for _ in range(20):
+                    px = random.randint(0, width - cur_w)
+                    py = random.randint(0, height - cur_h)
+                    new_box = np.array(
+                        [
+                            px + rel[0] * cur_sx,
+                            py + rel[1] * cur_sy,
+                            px + rel[2] * cur_sx,
+                            py + rel[3] * cur_sy,
+                        ],
+                        dtype=np.float32,
+                    )
+                    new_box[[0, 2]] = np.clip(new_box[[0, 2]], 0, width)
+                    new_box[[1, 3]] = np.clip(new_box[[1, 3]], 0, height)
+                    if new_box[2] - new_box[0] < 2 or new_box[3] - new_box[1] < 2:
+                        continue
+                    # 整个补丁区域都不能覆盖已有框，避免遮挡后产生错误标注
+                    patch_box = np.array([px, py, px + cur_w, py + cur_h], dtype=np.float32)
+                    if self._max_ioa(patch_box, bboxes) > self.patch_overlap_thres:
+                        continue
+                    if self._max_iou(new_box, bboxes) > self.iou_thres:
+                        continue
+                    placed = (px, py, cur_w, cur_h, new_box)
+                    break
+                if placed is not None:
+                    break
             if placed is None:
                 continue
 
-            px, py, new_box = placed
+            px, py, paste_w, paste_h, new_box = placed
             resized = cv2.resize(patch, (paste_w, paste_h), interpolation=cv2.INTER_LINEAR)
             img[py : py + paste_h, px : px + paste_w] = resized
             labels["img"] = img
