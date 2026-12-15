@@ -1,0 +1,53 @@
+# Lite-YOLO-More 🚀 YOLO26 轻量化配置（MALA + Fast_C3k2 + PConv/Ghost/SimSPPF）
+# 在现有 Lite-YOLO.yaml 基础上，backbone 再叠加三篇论文算子：
+#   第 1/3 层：Conv        -> PConvDown   （FasterNet 部分卷积下采样）
+#   第 5/7 层：Conv        -> GhostConv   （GhostNet 廉价卷积下采样）
+#   第 6/8 层：C3k2        -> Ghost_C3k2  （GhostBottleneck；或 C3Ghost）
+#   第 9 层：  SPPF        -> SimSPPF     （或 SPPF_Lite，args=[1024,5,2,4]）
+# head 与连接索引保持 Lite-YOLO 原样（Fast_C3k2 / C2PSA_MALA 不变）。
+# 原 cfg/Lite-YOLO.yaml 保持不动，可作为叠加前的基线做参数量/精度对照。
+
+nc: 80
+end2end: True
+reg_max: 1
+ch: 3
+scale: n  # 文件名不含 n/s/m/l/x 时会回退到 scales 的第一个键（n）
+scales: # [depth, width, max_channels]
+  n: [0.50, 0.25, 1024]
+  s: [0.50, 0.50, 1024]
+  m: [0.50, 1.00, 512]
+  l: [1.00, 1.00, 512]
+  x: [1.00, 1.50, 512]
+
+backbone:
+  # [from, repeats, module, args]
+  - [-1, 1, Conv, [64, 3, 2]]               # 0-P1/2
+  - [-1, 1, PConvDown, [128, 3, 2]]         # 1-P2/4   ← Conv -> PConvDown
+  - [-1, 2, C3k2, [256, False, 0.25]]       # 2（保持原样）
+  - [-1, 1, PConvDown, [256, 3, 2]]         # 3-P3/8   ← Conv -> PConvDown
+  - [-1, 2, C3k2, [512, False, 0.25]]       # 4
+  - [-1, 1, GhostConv, [512, 3, 2]]         # 5-P4/16  ← Conv -> GhostConv
+  - [-1, 2, Ghost_C3k2, [512, True]]        # 6        ← C3k2 -> Ghost_C3k2
+  - [-1, 1, GhostConv, [1024, 3, 2]]        # 7-P5/32  ← Conv -> GhostConv
+  - [-1, 2, Ghost_C3k2, [1024, True]]       # 8        ← C3k2 -> Ghost_C3k2
+  - [-1, 1, SimSPPF, [1024, 5, 2]]          # 9        ← SPPF -> SimSPPF
+  - [-1, 2, C2PSA_MALA, [1024]]             # 10（保持）
+
+head:
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]   # 11
+  - [[-1, 6], 1, Concat, [1]]                    # 12 cat backbone P4
+  - [-1, 2, Fast_C3k2, [512, True]]              # 13（保持）
+
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]   # 14
+  - [[-1, 4], 1, Concat, [1]]                    # 15 cat backbone P3
+  - [-1, 2, Fast_C3k2, [256, True]]              # 16（保持）
+
+  - [-1, 1, Conv, [256, 3, 2]]                   # 17
+  - [[-1, 13], 1, Concat, [1]]                   # 18 cat head P4
+  - [-1, 2, Fast_C3k2, [512, True]]              # 19（保持）
+
+  - [-1, 1, Conv, [512, 3, 2]]                   # 20
+  - [[-1, 10], 1, Concat, [1]]                   # 21 cat head P5
+  - [-1, 1, Fast_C3k2, [1024, True, 0.5, True]]  # 22（保持）
+
+  - [[16, 19, 22], 1, Detect, [nc]]              # 23 Detect(P3, P4, P5)

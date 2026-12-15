@@ -136,6 +136,11 @@ __all__ = (
     "PSA",
     "C2PSA_MALA",   # 新增：线性注意力 C2PSA
     "Fast_C3k2",    # 新增：PConv 化 C3k2
+    "PConvDown",    # 新增：PConv 下采样
+    "Ghost_C3k2",   # 新增：GhostBottleneck 化 C3k2
+    "SimSPPF",      # 新增：简化 SPPF
+    "SPPF_Lite",    # 新增：分组逐点卷积 SPPF
 )
 from .OurConv import *
 from .attention_lite import C2PSA_MALA, Fast_C3k2
+from .repro_lite import Ghost_C3k2, PConvDown, SimSPPF, SPPF_Lite   # 新增

@@ -56,6 +56,7 @@ from yololite.nn.modules import (
 )
 from yololite.nn.modules.OurConv import Partial_conv3
 from yololite.nn.modules.attention_lite import C2PSA_MALA, Fast_C3k2
+from yololite.nn.modules.repro_lite import Ghost_C3k2, PConvDown, SimSPPF, SPPF_Lite
 from yololite.utils import DEFAULT_CFG_DICT, DEFAULT_CFG_KEYS, LOGGER, colorstr, yaml_load
 from yololite.utils.checks import check_requirements
 from yololite.utils.loss import (
@@ -753,14 +754,16 @@ def parse_model(d, ch, verbose=True):
         SPP, SPPF, C2fPSA, C2PSA, DWConv, Focus, BottleneckCSP,
         C1, C2, C2f, C3k2, RepNCSPELAN4, ELAN1, ADown, AConv,
         SPPELAN, C2fAttn, C3, C3TR, C3Ghost, C3x, RepC3, PSA,
-        SCDown, C2fCIB, C2PSA_MALA, Fast_C3k2, nn.ConvTranspose2d, DWConvTranspose2d,
+        SCDown, C2fCIB, C2PSA_MALA, Fast_C3k2,
+        PConvDown, Ghost_C3k2, SimSPPF, SPPF_Lite,   # 新增
+        nn.ConvTranspose2d, DWConvTranspose2d,
     })
     
     # 定义需要重复次数参数的模块集合
     repeat_modules = frozenset({
         BottleneckCSP, C1, C2, C2f, C3k2, C2fAttn, C3, C3TR,
         C3Ghost, C3x, RepC3, C2fPSA, C2fCIB, C2PSA,
-        C2PSA_MALA, Fast_C3k2,
+        C2PSA_MALA, Fast_C3k2, Ghost_C3k2,   # 新增 Ghost_C3k2
     })
 
     for i, (f, n, m, args) in enumerate(d["backbone"] + d["head"]):  # from, number, module, args
@@ -794,8 +797,8 @@ def parse_model(d, ch, verbose=True):
                 args.insert(2, n)  # number of repeats
                 n = 1
             
-            # C3k2 / Fast_C3k2 特定逻辑（保持端到端 Detect 所需的 legacy=False）
-            if m in (C3k2, Fast_C3k2):
+            # C3k2 / Fast_C3k2 / Ghost_C3k2 特定逻辑（保持端到端 Detect 所需的 legacy=False）
+            if m in (C3k2, Fast_C3k2, Ghost_C3k2):
                 legacy = False
                 if scale in "mlx":
                     args[3] = True
