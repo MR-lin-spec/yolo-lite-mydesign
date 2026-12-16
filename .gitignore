@@ -2,3 +2,4 @@ weights/*
 *.pt
 *.pyc
 runs/*
+*/__pycache__/*
