@@ -30,6 +30,9 @@ ARGV = sys.argv or ["", ""]  # sometimes sys.argv = []
 CFG_FLOAT_KEYS = {  # integer or float arguments, i.e. x=2 and x=2.0
     "class_balanced_cutmix_gamma",
     "class_balanced_cutmix_target_ratio",
+    "data_moe_target_ratio",
+    "data_moe_balance_alpha",
+    "data_moe_temperature",
     "warmup_epochs",
     "box",
     "cls",
@@ -65,6 +68,7 @@ CFG_FRACTION_KEYS = {  # fractional float arguments with 0.0<=values<=1.0
     "class_balanced_cutmix_context",
     "class_balanced_cutmix_iou_thres",
     "class_balanced_cutmix_patch_overlap",
+    "data_moe_p",
     "conf",
     "iou",
     "fraction",

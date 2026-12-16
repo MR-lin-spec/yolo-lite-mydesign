@@ -855,6 +855,294 @@ class ClassBalancedCutMix:
         return labels
 
 
+_MOE_EXPERTS = (
+    "photometric",
+    "color",
+    "noise",
+    "blur",
+    "sharpen",
+    "flip",
+    "scale_shift",
+    "occlusion",
+)
+
+
+class _MoERouter:
+    """MoE 门控：按类别先验与专家历史使用频率做 Top-1 稀疏路由。"""
+
+    def __init__(self, n_experts, balance_alpha=1.0, temperature=1.0, expert_priors=None):
+        self.n = int(n_experts)
+        self.alpha = float(balance_alpha)
+        self.temp = max(float(temperature), 1e-6)
+        self.usage = np.zeros(self.n, dtype=np.float64)
+        self.priors = {}
+        for key, indices in (expert_priors or {}).items():
+            if not isinstance(indices, (list, tuple, set, np.ndarray)):
+                indices = [indices]
+            self.priors[int(key)] = [int(i) for i in indices if 0 <= int(i) < self.n]
+
+    def route(self, class_id=None):
+        """返回一个专家索引，并累计该专家的使用次数。"""
+        total = self.usage.sum()
+        freq = np.ones(self.n) / self.n if total < 1 else self.usage / total
+        balance = self.alpha * (1.0 / self.n - freq)
+
+        prior = np.zeros(self.n)
+        for idx in self.priors.get(class_id, []):
+            prior[idx] += 0.3
+        logits = (balance + prior) / self.temp + np.random.gumbel(0, 0.3, self.n)
+        idx = int(np.argmax(logits))
+        self.usage[idx] += 1
+        return idx
+
+    def report(self):
+        """返回专家调用统计，便于增强统计脚本输出。"""
+        return {
+            "total": int(self.usage.sum()),
+            **{name: int(self.usage[i]) for i, name in enumerate(_MOE_EXPERTS)},
+        }
+
+
+class DataMoE:
+    """MoE 类别平衡增强算子：按类别缺口采样 donor 图，再由 Router 激活一个专家。
+
+    与离线脚本 ``augdata_moe.py`` 的对应关系：
+    - Expert：8 个图像增强专家，几何专家同步更新检测框；
+    - Router：根据当前类别先验 + 专家负载做 Top-1 路由；
+    - Load Balancing：用专家历史频率惩罚热门专家，避免塌缩；
+    - 类别平衡：在线从缺口类别的 donor 图像替换当前样本，等效于离线复制增广。
+
+    ``__call__(labels) -> labels`` 保持与项目其它增强算子一致的接口。
+    """
+
+    # RDD2022China_Drone 的默认专家先验，可用 expert_priors 覆盖。
+    DEFAULT_EXPERT_PRIORS = {
+        0: (4, 5, 6),
+        1: (4, 5, 6),
+        2: (1, 2),
+        3: (7, 3, 6),
+    }
+
+    def __init__(
+        self,
+        dataset,
+        p=0.5,
+        nc=None,
+        target_ratio=1.0,
+        targets=None,
+        balance_alpha=1.0,
+        temperature=1.0,
+        expert_priors=None,
+    ):
+        assert 0.0 <= p <= 1.0, f"p must be in [0, 1], got {p}."
+        assert target_ratio > 0, f"target_ratio must be positive, got {target_ratio}."
+        self.dataset = dataset
+        self.p = float(p)
+        self.target_ratio = float(target_ratio)
+        self.targets = self._parse_targets(targets)
+        self.last_expert = None
+
+        names = getattr(dataset, "data", {}).get("names", {})
+        self.nc = int(nc or len(names))
+        counts = np.zeros(self.nc, dtype=np.float64)
+        self.donor_indices = {c: [] for c in range(self.nc)}
+        for idx, label in enumerate(dataset.labels):
+            cls = np.asarray(label["cls"]).reshape(-1).astype(np.int64)
+            cls = cls[(cls >= 0) & (cls < self.nc)]
+            if not len(cls):
+                continue
+            counts += np.bincount(cls, minlength=self.nc)
+            for c in np.unique(cls):
+                self.donor_indices[int(c)].append(idx)
+
+        self.current_counts = counts.copy()
+        default_target = counts.max() * self.target_ratio if self.nc else 0.0
+        self.target = np.array(
+            [self.targets.get(c, default_target) for c in range(self.nc)], dtype=np.float64
+        )
+        self.router = _MoERouter(
+            len(_MOE_EXPERTS),
+            balance_alpha=balance_alpha,
+            temperature=temperature,
+            priors=self.DEFAULT_EXPERT_PRIORS if expert_priors is None else expert_priors,
+        )
+
+    @staticmethod
+    def _parse_targets(targets):
+        """解析按类目标，支持 dict / '0:500,1:800' / '0=500 1=800'。"""
+        if not targets:
+            return {}
+        if isinstance(targets, dict):
+            return {int(k): int(v) for k, v in targets.items()}
+        out = {}
+        for item in str(targets).replace(" ", ",").split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if ":" not in item and "=" not in item:
+                raise ValueError(f"无法解析 DataMoE targets: {item!r}")
+            key, value = item.replace("=", ":").split(":", 1)
+            out[int(key)] = int(value)
+        return out
+
+    def _sample_donor_class(self):
+        candidates = [
+            c
+            for c in range(self.nc)
+            if self.current_counts[c] < self.target[c] and self.donor_indices[c]
+        ]
+        if not candidates:
+            return None
+        weights = [self.target[c] - self.current_counts[c] for c in candidates]
+        return random.choices(candidates, weights=weights, k=1)[0]
+
+    def _load_donor(self, class_id):
+        donor_idx = random.choice(self.donor_indices[class_id])
+        try:
+            donor = self.dataset.get_image_and_label(donor_idx)
+        except Exception as exc:  # 图像损坏时跳过该 donor
+            LOGGER.warning(f"DataMoE 读取 donor 失败: {exc}")
+            return None
+        if donor.get("img") is None:
+            return None
+        donor["im_file"] = str(donor.get("im_file", ""))
+        return donor
+
+    def _dominant_class(self, labels):
+        cls = np.asarray(labels.get("cls", [])).reshape(-1).astype(np.int64)
+        cls = cls[(cls >= 0) & (cls < self.nc)]
+        if not len(cls):
+            return None
+        present = np.unique(cls)
+        return int(min(present, key=lambda c: self.current_counts[c]))
+
+    @staticmethod
+    def _expert_photometric(img):
+        return cv2.convertScaleAbs(
+            img, alpha=random.uniform(0.6, 1.4), beta=random.uniform(-40, 40)
+        )
+
+    @staticmethod
+    def _expert_color(img):
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
+        hsv[..., 0] = (hsv[..., 0] + random.uniform(-25, 25)) % 180
+        hsv[..., 1] = np.clip(hsv[..., 1] * random.uniform(0.6, 1.5), 0, 255)
+        hsv[..., 2] = np.clip(hsv[..., 2] * random.uniform(0.7, 1.3), 0, 255)
+        return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+
+    @staticmethod
+    def _expert_noise(img):
+        sigma = random.uniform(5, 15)
+        noise = np.random.normal(0, sigma, img.shape).astype(np.float32)
+        return np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+
+    @staticmethod
+    def _expert_blur(img):
+        k = random.choice([3, 5])
+        return cv2.GaussianBlur(img, (k, k), 0)
+
+    @staticmethod
+    def _expert_sharpen(img):
+        kernel = np.array([[-1, -1, -1], [-1, 9, -1], [-1, -1, -1]], dtype=np.float32)
+        return cv2.filter2D(img, -1, kernel)
+
+    @staticmethod
+    def _expert_flip(img, boxes, width, height):
+        if random.random() < 0.7:
+            img = cv2.flip(img, 1)
+            boxes[:, [0, 2]] = width - boxes[:, [2, 0]]
+        else:
+            img = cv2.flip(img, 0)
+            boxes[:, [1, 3]] = height - boxes[:, [3, 1]]
+        return img, boxes
+
+    @staticmethod
+    def _expert_scale_shift(img, boxes, width, height):
+        scale = random.uniform(0.7, 1.3)
+        tx, ty = random.uniform(-0.15, 0.15), random.uniform(-0.15, 0.15)
+        matrix = np.array([[scale, 0, tx * width], [0, scale, ty * height]], dtype=np.float32)
+        img = cv2.warpAffine(img, matrix, (width, height), borderValue=(114, 114, 114))
+        boxes[:, [0, 2]] = boxes[:, [0, 2]] * scale + tx * width
+        boxes[:, [1, 3]] = boxes[:, [1, 3]] * scale + ty * height
+        return img, boxes
+
+    @staticmethod
+    def _expert_occlusion(img):
+        height, width = img.shape[:2]
+        for _ in range(random.randint(1, 3)):
+            x = random.randint(0, width - 1)
+            y = random.randint(0, height - 1)
+            bw = int(width * random.uniform(0.05, 0.2))
+            bh = int(height * random.uniform(0.05, 0.2))
+            color = tuple(int(c) for c in np.random.randint(0, 255, 3))
+            cv2.rectangle(img, (x, y), (min(x + bw, width), min(y + bh, height)), color, -1)
+        return img
+
+    def _write_boxes(self, labels, boxes, width, height, fmt, normalized, cls_ndim):
+        boxes = np.asarray(boxes, dtype=np.float32).reshape(-1, 4)
+        boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]], 0, width)
+        boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]], 0, height)
+        keep = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1]) & (boxes[:, 2] - boxes[:, 0] >= 2) & (
+            boxes[:, 3] - boxes[:, 1] >= 2
+        )
+        boxes = boxes[keep]
+        cls = np.asarray(labels["cls"]).reshape(-1)[keep]
+
+        instances = Instances(boxes, bbox_format="xyxy", normalized=False)
+        if fmt != "xyxy":
+            instances.convert_bbox(format=fmt)
+        if normalized:
+            instances.normalize(width, height)
+        labels["instances"] = instances
+        labels["cls"] = cls.reshape(-1, 1) if cls_ndim > 1 else cls
+        labels["bboxes"] = np.asarray(instances.bboxes, dtype=np.float32)
+
+    def _apply_expert(self, expert_idx, labels):
+        name = _MOE_EXPERTS[expert_idx]
+        self.last_expert = name
+        img = labels["img"]
+        height, width = img.shape[:2]
+
+        if name in ("flip", "scale_shift"):
+            original_cls_ndim = np.asarray(labels["cls"]).ndim
+            instances = deepcopy(labels["instances"])
+            fmt = instances._bboxes.format
+            normalized = instances.normalized
+            instances.convert_bbox(format="xyxy")
+            instances.denormalize(width, height)
+            boxes = np.asarray(instances.bboxes, dtype=np.float32).copy()
+            if len(np.asarray(labels["cls"]).reshape(-1)) != len(boxes):
+                return labels
+            fn = self._expert_flip if name == "flip" else self._expert_scale_shift
+            img, boxes = fn(img, boxes, width, height)
+            labels["img"] = img
+            self._write_boxes(labels, boxes, width, height, fmt, normalized, original_cls_ndim)
+            return labels
+
+        fn = getattr(self, f"_expert_{name}")
+        labels["img"] = fn(img)
+        return labels
+
+    def __call__(self, labels):
+        current_cls = np.asarray(labels.get("cls", [])).reshape(-1).astype(np.int64)
+        donor_cls = self._sample_donor_class()
+        class_id = None
+
+        if donor_cls is not None and random.random() < self.p:
+            if donor_cls not in current_cls:
+                donor = self._load_donor(donor_cls)
+                if donor is not None:
+                    labels = donor
+                    class_id = donor_cls
+                    self.current_counts[donor_cls] += 1
+
+        if class_id is None:
+            class_id = self._dominant_class(labels)
+
+        expert_idx = self.router.route(class_id)
+        return self._apply_expert(expert_idx, labels)
+
+
 class RandomFlip:
     """
     Applies a random horizontal or vertical flip to an image with a given probability.

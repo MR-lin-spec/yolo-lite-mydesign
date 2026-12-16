@@ -26,6 +26,7 @@ from yololite.data.augment import (
     ClassBalancedCutMix,
     Compose,
     CopyPaste,
+    DataMoE,
     Format,
     LetterBox,
     MixUp,
@@ -54,6 +55,9 @@ _ALIASES = {
     "balancedcutmix": "ClassBalancedCutMix",
     "minorityboostcutmix": "ClassBalancedCutMix",
     "minorityboost": "ClassBalancedCutMix",
+    "datamoe": "DataMoE",
+    "data_moe": "DataMoE",
+    "moe": "DataMoE",
 }
 
 
@@ -64,7 +68,20 @@ def parse_op_spec(spec):
     elif isinstance(spec, dict):
         name = spec.get("name") or spec.get("op") or spec.get("type")
         kwargs = dict(spec.get("kwargs", {}))
-        for key in ("p", "n", "direction", "mode", "hgain", "sgain", "vgain", "alpha"):
+        for key in (
+            "p",
+            "n",
+            "direction",
+            "mode",
+            "hgain",
+            "sgain",
+            "vgain",
+            "alpha",
+            "target_ratio",
+            "targets",
+            "balance_alpha",
+            "temperature",
+        ):
             if key in spec:
                 kwargs[key] = spec[key]
     else:
@@ -126,6 +143,16 @@ def _resolve_kwargs(name, dataset, imgsz, hyp, stretch, user_kwargs, force_p):
             sgain=_hyp_get(hyp, "hsv_s", 0.7),
             vgain=_hyp_get(hyp, "hsv_v", 0.4),
         )
+    elif name == "DataMoE":
+        kwargs = dict(
+            dataset=dataset,
+            p=_hyp_get(hyp, "data_moe_p", 0.5),
+            target_ratio=_hyp_get(hyp, "data_moe_target_ratio", 1.0),
+            targets=_hyp_get(hyp, "data_moe_targets", None),
+            balance_alpha=_hyp_get(hyp, "data_moe_balance_alpha", 1.0),
+            temperature=_hyp_get(hyp, "data_moe_temperature", 1.0),
+            expert_priors=_hyp_get(hyp, "data_moe_expert_priors", None),
+        )
     elif name == "MixUp":
         kwargs = dict(dataset=dataset, p=_hyp_get(hyp, "mixup", 0.0))
     elif name == "CopyPaste":
@@ -157,6 +184,7 @@ def create_augment_op(spec, dataset, imgsz, hyp, stretch=False, force_p=False):
         "RandomFlip": RandomFlip,
         "SelfCutMix": SelfCutMix,
         "ClassBalancedCutMix": ClassBalancedCutMix,
+        "DataMoE": DataMoE,
         "MixUp": MixUp,
         "CopyPaste": CopyPaste,
         "Albumentations": Albumentations,
@@ -200,7 +228,7 @@ def visualize_augmentations(data_yaml, out_dir, ops, imgsz=640, per_op=1, seed=0
     valid_indices = [i for i, label in enumerate(base.labels) if len(label["cls"]) > 0]
     if not valid_indices:
         raise RuntimeError(f"训练集中没有可用标注图像: {data['train']}")
-    # Mosaic / MixUp / CopyPaste 会从 dataset.buffer 采样其它图像
+    # Mosaic / MixUp / CopyPaste / DataMoE 会从 dataset 中采样其它图像
     base.buffer = valid_indices
     base.max_buffer_length = len(valid_indices)
 

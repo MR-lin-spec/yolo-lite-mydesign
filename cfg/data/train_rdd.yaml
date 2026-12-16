@@ -3,11 +3,12 @@
 # 相对路径均按 yololite 项目根目录解析。
 
 model: cfg/Lite-YOLO-More.yaml       # 最新模型结构
-weights: runs/detect/litepretrain_rdd_test_2/weights/best.pt  # 增强训练权重（按 key+shape 交集迁移）
-data: /media/yflzh/sda33/my_dataset/RDD2022China_Drone/data.yaml
+weights: /media/yflzh/sdb00/Semi-Supervised-Project/yololite/runs/detect/litemore_rdd_enhanced/weights/best.pt 
+#/media/yflzh/sdb00/Semi-Supervised-Project/yololite/weights/yolo26n.pt  # 增强训练权重（按 key+shape 交集迁移）
+data: /media/yflzh/sda33/my_dataset/RDD2022China_Drone/data2.yaml
 
 epochs: 150
-batch: 8
+batch: 12
 imgsz: 640
 workers: 4
 device: null          # null=自动选择；也可填 0 / cpu
@@ -15,7 +16,7 @@ lr0: 0.01
 patience: 120
 
 project: runs/detect
-name: litemore_rdd_enhanced
+name: litemore_rdd_enhanced2
 exist_ok: true
 val: true
 plots: false
@@ -29,13 +30,16 @@ data_stats_per_class: 1
 # 数据增强操作（YAML 驱动；留空则使用框架默认 v8_transforms）
 augment_ops:
   # 以下操作均不改变实例数量
-  - name: RandomHSV
-  - name: Albumentations
-  - name: RandomFlip
-    kwargs: {direction: horizontal, p: 0.5}
+  #- name: RandomHSV
+  #- name: Albumentations
+  #- name: RandomFlip
+  #  kwargs: {direction: horizontal, p: 0.5}
   # 少数类增补：保留全部多数类框，只额外补入少数类框
-  - name: MinorityBoostCutMix
-    kwargs: {p: 0.85, context_ratio: 0.35, target_ratio: 1.0, max_add: 2, iou_thres: 0.3, patch_overlap_thres: 0.02}
+  #- name: MinorityBoostCutMix
+  # kwargs: {p: 0.85, context_ratio: 0.35, target_ratio: 1.0, max_add: 2, iou_thres: 0.3, patch_overlap_thres: 0.02}
+  # DataMoE：取消注释即可启用（8 专家 Top-1 路由 + 缺口类别 donor 替换）
+  - name: DataMoE
+    kwargs: {p: 0.5, target_ratio: 1.0, balance_alpha: 1.0, temperature: 1.0}
 
 # 增强后示例绘图（训练前执行，输出到 runs 目录）
 augment_viz: true
