@@ -212,6 +212,93 @@ def set_logging(name="LOGGING_NAME", verbose=True):
 
 # Set logger
 LOGGER = set_logging(LOGGING_NAME, verbose=VERBOSE)  # define globally (used in train.py, val.py, predict.py, etc.)
+FILE_LOGGER = logging.getLogger(f"{LOGGING_NAME}.file")  # 只写 .log，不重复输出到终端
+FILE_LOGGER.setLevel(logging.INFO if VERBOSE else logging.ERROR)
+FILE_LOGGER.propagate = False
+
+_LOG_FILE_ATTR = "_yololite_log_file"
+
+
+class _PlainFileFormatter(logging.Formatter):
+    """写入文件时去掉终端颜色控制符，保证 .log 可直接阅读。"""
+
+    _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+
+    def format(self, record):
+        """Return the log message without ANSI color codes."""
+        return self._ANSI_ESCAPE.sub("", super().format(record))
+
+
+class _LogBufferHandler(logging.Handler):
+    """缓存训练器创建前的日志，待 .log 路径确定后统一写入。"""
+
+    def __init__(self):
+        super().__init__(level=logging.INFO)
+        self.messages = []
+
+    def emit(self, record):
+        """Store the formatted message for later replay into the run log file."""
+        try:
+            self.messages.append(self.format(record))
+        except Exception:
+            self.handleError(record)
+
+
+_LOG_BUFFER_HANDLER = _LogBufferHandler()
+_LOG_BUFFER_HANDLER.setFormatter(_PlainFileFormatter("%(message)s"))
+LOGGER.addHandler(_LOG_BUFFER_HANDLER)
+
+
+def set_logfile(log_path, logger=None, mode="a"):
+    """把日志同步写入指定 .log 文件，终端输出保持不变。
+
+    Args:
+        log_path: .log 文件路径，通常位于 runs/<project>/<name>/training.log。
+        logger: 目标 logger，默认使用全局 LOGGER。
+        mode: 文件写入模式，默认追加，便于恢复训练继续记录。
+
+    Returns:
+        logging.FileHandler: 新绑定或已存在的日志文件处理器。
+    """
+    logger = LOGGER if logger is None else logger
+    FILE_LOGGER.setLevel(logger.level)
+    log_path = Path(log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    closed = set()
+    for target in (logger, FILE_LOGGER):
+        for handler in tuple(target.handlers):
+            is_log_file = getattr(handler, _LOG_FILE_ATTR, False) or getattr(handler, "_yololite_train_log", False)
+            if is_log_file and id(handler) not in closed:
+                target.removeHandler(handler)
+                handler.close()
+                closed.add(id(handler))
+
+    if _LOG_BUFFER_HANDLER.messages:
+        with open(log_path, mode, encoding="utf-8") as f:
+            f.write("\n".join(_LOG_BUFFER_HANDLER.messages) + "\n")
+        _LOG_BUFFER_HANDLER.messages.clear()
+    if _LOG_BUFFER_HANDLER in LOGGER.handlers:
+        LOGGER.removeHandler(_LOG_BUFFER_HANDLER)
+
+    file_handler = logging.FileHandler(log_path, mode=mode, encoding="utf-8")
+    file_handler.setFormatter(_PlainFileFormatter("%(message)s"))
+    file_handler.setLevel(logger.level)
+    setattr(file_handler, _LOG_FILE_ATTR, True)
+    logger.addHandler(file_handler)
+    if FILE_LOGGER is not logger:
+        FILE_LOGGER.addHandler(file_handler)
+    return file_handler
+
+
+def format_duration(seconds):
+    """把秒数格式化为 HH:MM:SS，便于终端与 .log 统一展示运行时间。"""
+    seconds = max(0, int(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
 for logger in "sentry_sdk", "urllib3.connectionpool":
     logging.getLogger(logger).setLevel(logging.CRITICAL + 1)
 

@@ -2,7 +2,6 @@
 
 from functools import partial
 import gc
-import logging
 import math
 import random
 import time
@@ -27,6 +26,8 @@ from yololite.utils import (
     LOGGER,
     TQDM,
     colorstr,
+    format_duration,
+    set_logfile,
     yaml_save,
 )
 from yololite.utils.checks import check_imgsz, print_args
@@ -100,14 +101,7 @@ class DetectionTrainer:
         self.args.save_dir = str(self.save_dir)  # 保存目录字符串
         yaml_save(self.save_dir / "args.yaml", vars(self.args))  # 保存运行参数
         self.train_log_path = self.save_dir / "training.log"
-        for handler in tuple(LOGGER.handlers):
-            if getattr(handler, "_yololite_train_log", False):
-                LOGGER.removeHandler(handler)
-                handler.close()
-        self.train_log_handler = logging.FileHandler(self.train_log_path, mode="a", encoding="utf-8")
-        self.train_log_handler.setFormatter(logging.Formatter("%(message)s"))
-        self.train_log_handler._yololite_train_log = True
-        LOGGER.addHandler(self.train_log_handler)
+        self.train_log_handler = set_logfile(self.train_log_path)
         self.last, self.best = self.wdir / "last.pt", self.wdir / "best.pt"  # 检查点路径
         self.save_period = self.args.save_period  # 保存周期
 
@@ -658,14 +652,16 @@ class DetectionTrainer:
             epoch += 1  # 更新 epoch 计数
 
         # 最终验证
-        seconds = time.time() - self.train_time_start
-        LOGGER.info(f"\n{epoch - self.start_epoch + 1} 个周期完成，耗时 {seconds / 3600:.3f} 小时。")
         self.final_eval()  # 最终评估
         if self.args.plots:
             self.plot_metrics()  # 绘制指标
         self._clear_memory()  # 清理内存
-        LOGGER.removeHandler(self.train_log_handler)
-        self.train_log_handler.close()
+
+        seconds = time.time() - self.train_time_start
+        LOGGER.info(
+            f"\n{epoch - self.start_epoch + 1} 个周期完成，"
+            f"训练总耗时 {format_duration(seconds)}（{seconds / 3600:.3f} 小时）。"
+        )
 
     def _get_memory(self):
         """获取加速器的内存利用率（单位：GB）。"""

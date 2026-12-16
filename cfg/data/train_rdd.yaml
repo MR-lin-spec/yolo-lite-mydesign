@@ -2,7 +2,8 @@
 # 修改本文件后直接运行 python main.py，无需命令行参数。
 # 相对路径均按 yololite 项目根目录解析。
 
-weights: weights/Lite-YOLO-n.pt
+model: cfg/Lite-YOLO-More.yaml       # 最新模型结构
+weights: runs/detect/litepretrain_rdd_test_2/weights/best.pt  # 增强训练权重（按 key+shape 交集迁移）
 data: /media/yflzh/sda33/my_dataset/RDD2022China_Drone/data.yaml
 
 epochs: 150
@@ -14,7 +15,7 @@ lr0: 0.01
 patience: 120
 
 project: runs/detect
-name: litepretrain_rdd_test_2
+name: litemore_rdd_enhanced
 exist_ok: true
 val: true
 plots: false

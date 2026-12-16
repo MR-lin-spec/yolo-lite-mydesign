@@ -22,9 +22,12 @@ from yololite.data.utils import check_det_dataset
 from yololite.nn.tasks import attempt_load_one_weight, attempt_load_weights
 from yololite.utils import (
     DEFAULT_CFG,
+    FILE_LOGGER,
     LOGGER,
     TQDM,
     colorstr,
+    format_duration,
+    set_logfile,
     yaml_save,
 )
 from yololite.utils.checks import check_imgsz, print_args
@@ -99,6 +102,8 @@ class DetectionTrainer:
         self.wdir.mkdir(parents=True, exist_ok=True)  # 创建目录
         self.args.save_dir = str(self.save_dir)  # 保存目录字符串
         yaml_save(self.save_dir / "args.yaml", vars(self.args))  # 保存运行参数
+        self.train_log_path = self.save_dir / "training.log"
+        self.train_log_handler = set_logfile(self.train_log_path)
         self.last, self.best = self.wdir / "last.pt", self.wdir / "best.pt"  # 检查点路径
         self.save_period = self.args.save_period  # 保存周期
 
@@ -164,6 +169,7 @@ class DetectionTrainer:
                 self.scheduler.step()  # 更新学习率
 
             self._model_train()  # 设置模型训练模式
+            LOGGER.info(self.progress_string())  # 终端与 .log 均记录表头
             pbar = TQDM(enumerate(self.train_loader), total=nb)  # 进度条
 
             # 关闭马赛克增强
@@ -215,18 +221,17 @@ class DetectionTrainer:
                         if self.stop:
                             break
 
-                # 日志
+                # 日志：进度条仍只在终端显示，相同内容写入 .log 避免刷屏
                 loss_length = self.tloss.shape[0] if len(self.tloss.shape) else 1
-                pbar.set_description(
-                    ("%11s" * 2 + "%11.4g" * (2 + loss_length))
-                    % (
-                        f"{epoch + 1}/{self.epochs}",
-                        f"{self._get_memory():.3g}G",
-                        *(self.tloss if loss_length > 1 else torch.unsqueeze(self.tloss, 0)),
-                        batch["cls"].shape[0],
-                        batch["img"].shape[-1],
-                    )
+                progress = ("%11s" * 2 + "%11.4g" * (2 + loss_length)) % (
+                    f"{epoch + 1}/{self.epochs}",
+                    f"{self._get_memory():.3g}G",
+                    *(self.tloss if loss_length > 1 else torch.unsqueeze(self.tloss, 0)),
+                    batch["cls"].shape[0],
+                    batch["img"].shape[-1],
                 )
+                pbar.set_description(progress)
+                FILE_LOGGER.info(progress)
                 if self.args.plots and ni in self.plot_idx:
                     self.plot_training_samples(batch, ni)
 
@@ -266,12 +271,16 @@ class DetectionTrainer:
             epoch += 1
 
         # 最终评估
-        seconds = time.time() - self.train_time_start
-        LOGGER.info(f"\n{epoch - self.start_epoch + 1} 个周期完成，耗时 {seconds / 3600:.3f} 小时。")
         self.final_eval()
         if self.args.plots:
             self.plot_metrics()
         self._clear_memory()
+
+        seconds = time.time() - self.train_time_start
+        LOGGER.info(
+            f"\n{epoch - self.start_epoch + 1} 个周期完成，"
+            f"训练总耗时 {format_duration(seconds)}（{seconds / 3600:.3f} 小时）。"
+        )
 
     # ------------------------------------------------------------------ #
     # 训练设置
