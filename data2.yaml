@@ -1,0 +1,14 @@
+# RDD2022 China_Drone 数据集（YOLO 格式）
+# 本地标签首列实际出现 0/1/2/3，共 4 类，与 RDD2022 官方 4 类一致。
+# 原图目录: train/images, val/images；标签目录: train/labels, val/labels
+
+path:  /media/yflzh/sda33/my_dataset/zippackage/RDD2022Country/RDD2022China_moe
+train: val/images
+val: val/images
+
+nc: 4
+names:
+  0: D00_longitudinal_crack      # 纵向裂缝
+  1: D10_transverse_crack        # 横向裂缝
+  2: D20_network_crack           # 网状裂缝 / 龟裂
+  3: D40_pothole                 # 坑洞
